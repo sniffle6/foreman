@@ -183,8 +183,9 @@ built: `spawn` and `output` for reads, `write` for writes, all taking a local
   the ssh argv, and is what the tests cover. Under `cfg(test)` the seam
   refuses to start a network process, as `remote_probe::spawn_network` does.
 - Cancel and timeout kill the local `ssh`. For reads that is enough: the
-  remote `git` dies on its closed pipe. For a push it is an experiment (see
-  below).
+  remote `git` dies on its closed pipe. For a push it is not: experiment 2
+  showed the push carries on and lands. On a Remote the push control stops
+  the wait, says so, and the window re-reads afterwards.
 - A commit is never killed locally because that would leave `index.lock`
   (`git::write`). Over ssh a dropped connection can do the same thing and
   nothing here can prevent it. Accepted: the next command shows git's own
@@ -289,16 +290,58 @@ Remote. Every command that takes it writes, and this run was read-only. It
 is the same git reading the same bytes, so it is covered by experiment 3's
 commit or the first write card, not assumed here.
 
+## Results, 2026-11-25, experiments 2 and 3
+
+Same Remote, same client and flags as experiment 1. Both ran in a throwaway
+repository under `/tmp` on the Remote, since removed; no real checkout or
+origin was touched. The script was a Python port of
+`git_history::git::remote_script`, asserted equal to the strings that
+function's table test pins, not the Rust function itself (the seam refuses
+a network process under `cfg(test)`).
+
+Experiment 3, passed:
+
+- A 177-byte message (leading dash, both quote kinds, `$HOME`, backticks,
+  `$(id)`, backslashes, UTF-8 up to four bytes, a blank line, an indented
+  line with a tab, a `#` line, a `-- ` line, shell metacharacters) went as
+  an `-m` argument of `commit --only`. `git log -1 --format=%B` on the
+  Remote was byte for byte what git on this PC stores for the same message.
+  Neither equals the raw message: git's own cleanup strips trailing
+  whitespace, here and there alike.
+- This was also git's first read of the NUL path list from ssh's stdin
+  (`--pathspec-from-file=- --pathspec-file-nul`, list joined with NUL and
+  no trailing one, as `commit::over_paths` sends it). `add
+  --intent-to-add` and `commit --only` took three paths (a space, a leading
+  dash, UTF-8 with a double quote) from a directory with a space and a
+  quote in its name. Exactly those three were committed; a fourth file
+  stayed untracked.
+
+Experiment 2, the remote git survives:
+
+- A `git push` held for 25 s by a `pre-receive` hook; the local `ssh` was
+  killed (whole tree) 6 s in. On the Remote, `git push`, `receive-pack` and
+  the hook all kept running, re-parented to pid 1, and the push **landed**:
+  the branch was in the origin afterwards. No lock file was left.
+- So on a Remote, killing `ssh` does not cancel a push. The control is
+  labelled as stop waiting, and after it the window must re-read, because
+  the push may still complete. The push timeout is the same thing: it stops
+  the wait, not the push.
+- Limits of this run: the origin was a local bare repository, not https,
+  and the push was silent while it waited. A push that is writing progress
+  when the pipe closes may die on the write. That makes the outcome
+  "sometimes cancelled", which is still not something to call Cancel.
+
 ## Experiments that gate the build
 
 1. *Passed, see the Results above.* The same three checks through
    `C:\Windows\System32\OpenSSH\ssh.exe`,
    which is what foreman spawns. Its stdin handling is the one that matters.
    A failure of the NUL list changes how paths travel.
-2. Kill the local `ssh` during a slow `git push` on the Remote and check
-   what is left running there. If the remote git survives, cancel on a
+2. *Run: the remote git survives, so the relabel applies. See the Results
+   above.* Kill the local `ssh` during a slow `git push` on the Remote and
+   check what is left running there. If the remote git survives, cancel on a
    Remote push is relabelled as "stop waiting", not hidden.
-3. A commit message with quotes, newlines, a leading dash and non-ASCII
+3. *Passed, see the Results above.* A commit message with quotes, newlines, a leading dash and non-ASCII
    text, through the wrapped script, compared byte for byte with
    `git log -1 --format=%B` on the Remote.
 4. A Remote where git is not on the non-login PATH (Homebrew on macOS is the
