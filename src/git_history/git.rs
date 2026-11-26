@@ -52,8 +52,20 @@ pub(super) struct Exit {
     status: mpsc::Receiver<Result<ExitStatus, GitError>>,
     /// Run through `ssh`, whose own failures exit 255.
     ssh: bool,
+    /// Tells this child's watchdog alone to kill it (the caller's cancel
+    /// flag may be shared with other reads).
+    kill: Arc<AtomicBool>,
 }
 impl Exit {
+    /// End a read whose output went past its cap: kill it rather than let
+    /// it stream to its end (over ssh, a huge file would cross the link in
+    /// full, or run into the timeout). The verdict is `TooLarge`, never the
+    /// kill's own `Cancelled`.
+    fn too_large(self) -> GitError {
+        self.kill.store(true, Ordering::Relaxed);
+        let _ = self.status.recv();
+        GitError::TooLarge
+    }
     /// Wait for the watchdog's verdict. Callers must have drained or dropped
     /// stdout first, or set a timeout: a child blocked on a full pipe never exits.
     pub(super) fn finish(self) -> Result<(), GitError> {
@@ -95,7 +107,11 @@ fn failed(code: Option<i32>, ssh: bool, text: String) -> GitError {
     }
 }
 
-fn drain(mut pipe: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
+/// Up to `limit` bytes of `pipe`, and whether there were more. Reads to EOF
+/// (stderr, and a write's output, whose child must never block on a full
+/// pipe), unless `stop`: then it stops at the first byte past `limit`, for a
+/// read that is ended there ([`Exit::too_large`]).
+fn drain(mut pipe: impl Read, limit: usize, stop: bool) -> std::io::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     let mut overflow = false;
     let mut buf = [0; 8192];
@@ -107,6 +123,9 @@ fn drain(mut pipe: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> 
         let keep = n.min(limit.saturating_sub(bytes.len()));
         overflow |= keep < n;
         bytes.extend_from_slice(&buf[..keep]);
+        if overflow && stop {
+            break;
+        }
     }
     Ok((bytes, overflow))
 }
@@ -397,14 +416,19 @@ fn start(
     let input = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
     let pipe = child.stderr.take().unwrap();
-    let stderr =
-        std::thread::spawn(move || drain(pipe, STDERR_CAP).map(|(b, _)| b).unwrap_or_default());
+    let stderr = std::thread::spawn(move || {
+        drain(pipe, STDERR_CAP, false)
+            .map(|(b, _)| b)
+            .unwrap_or_default()
+    });
     let (tx, status) = mpsc::channel();
     let stop = cancel.clone();
+    let kill = Arc::new(AtomicBool::new(false));
+    let killed = kill.clone();
     let start = Instant::now();
     std::thread::spawn(move || {
         let outcome = loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || killed.load(Ordering::Relaxed) {
                 break Err(GitError::Cancelled);
             }
             if timeout.is_some_and(|t| start.elapsed() > t) {
@@ -429,6 +453,7 @@ fn start(
             stderr,
             status,
             ssh,
+            kill,
         },
     ))
 }
@@ -468,7 +493,10 @@ fn collect_as(
     cap: usize,
     differ: bool,
 ) -> Result<Vec<u8>, GitError> {
-    let drained = drain(stdout, cap);
+    let drained = drain(stdout, cap, true);
+    if drained.as_ref().is_ok_and(|(_, overflow)| *overflow) {
+        return Err(exit.too_large());
+    }
     let differ = differ && drained.as_ref().is_ok_and(|(b, _)| !b.is_empty());
     exit.finish_differ(differ)?;
     let (bytes, overflow) = drained.map_err(|e| GitError::Io(e.to_string()))?;
@@ -667,8 +695,12 @@ impl<'a> Reads<'a> {
         let link = self.link()?;
         link.send(&request)?;
         link.stdin = None;
-        let drained = drain(&mut link.stdout, cap);
+        let drained = drain(&mut link.stdout, cap, true);
+        let overflow = drained.as_ref().is_ok_and(|(_, overflow)| *overflow);
         if let Some(exit) = link.exit.take() {
+            if overflow {
+                return Err(exit.too_large());
+            }
             exit.finish()?;
         }
         let (bytes, overflow) = drained.map_err(|e| GitError::Io(e.to_string()))?;
@@ -762,12 +794,12 @@ pub(super) fn write(
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let stdout = std::thread::spawn(move || {
-        drain(out, WRITE_OUTPUT_CAP)
+        drain(out, WRITE_OUTPUT_CAP, false)
             .map(|(b, _)| b)
             .unwrap_or_default()
     });
     let stderr = std::thread::spawn(move || {
-        drain(err, WRITE_OUTPUT_CAP)
+        drain(err, WRITE_OUTPUT_CAP, false)
             .map(|(b, _)| b)
             .unwrap_or_default()
     });
@@ -869,6 +901,52 @@ mod tests {
         assert_eq!(exit.finish(), Err(GitError::Cancelled));
         assert!(start.elapsed() < Duration::from_secs(5));
         drop(stdout);
+    }
+
+    /// A read past its cap is ended there, not drained to its end: an
+    /// endless writer comes back as `TooLarge` at once, not at the timeout
+    /// and not as the kill's `Cancelled`, and the caller's cancel flag is
+    /// left alone. The same for the last read over a [`Reads`] link.
+    #[test]
+    fn a_read_past_its_cap_is_ended_at_once() {
+        let have_sh = Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !have_sh {
+            eprintln!("skipped: no sh");
+            return;
+        }
+        let endless = || {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "while :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done",
+            ]);
+            cmd
+        };
+        let never = flag(false);
+        let begun = Instant::now();
+        let (_, stdout, exit) = start(
+            piped(endless()),
+            false,
+            &never,
+            Some(Duration::from_secs(20)),
+            false,
+        )
+        .unwrap();
+        assert_eq!(collect((stdout, exit), 64 * 1024), Err(GitError::TooLarge));
+        let reads = Reads::over(endless(), &never, Duration::from_secs(20));
+        assert_eq!(reads.last(&["log"], 64 * 1024), Err(GitError::TooLarge));
+        assert!(
+            begun.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert!(
+            !never.load(Ordering::Relaxed),
+            "the caller's flag is untouched"
+        );
     }
 
     #[test]

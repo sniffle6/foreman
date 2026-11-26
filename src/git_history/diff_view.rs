@@ -298,15 +298,24 @@ fn message(e: git::GitError) -> String {
 }
 
 /// Resolve `rev:path` specs to their object ids, the first read of `reads`.
+/// A read there drops git's stderr, so when they do not resolve, each is
+/// asked alone (same link, failure only) to name the one that does not.
 fn blob_ids(reads: &mut git::Reads, specs: &[String]) -> Result<Vec<String>, String> {
     let mut args = vec!["rev-parse"];
     args.extend(specs.iter().map(String::as_str));
-    let answer = reads.ask(&args).map_err(message)?;
-    let ids: Vec<String> = answer
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let Some(answer) = reads.ask(&args).map_err(message)? else {
+        for spec in specs {
+            if reads
+                .ask(&["rev-parse", "--verify", "--quiet", spec])
+                .map_err(message)?
+                .is_none()
+            {
+                return Err(format!("Git cannot resolve {spec}"));
+            }
+        }
+        return Err("Git could not read this diff".into());
+    };
+    let ids: Vec<String> = answer.lines().map(str::to_owned).collect();
     if ids.len() != specs.len() || !ids.iter().all(|id| is_object_id(id)) {
         return Err("Git could not read this diff".into());
     }
@@ -446,6 +455,14 @@ impl DiffView {
     }
     pub(crate) fn site(&self) -> Option<&git::Site> {
         self.site.as_ref()
+    }
+    /// The error the window shows once its read has failed.
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> Option<&str> {
+        match &self.result {
+            Some(Err(e)) => Some(e),
+            _ => None,
+        }
     }
     /// Show `target`, read at `site` (the opening window's). The load starts
     /// lazily on the next `show`, so restore can call this without an egui
@@ -997,8 +1014,8 @@ fn paint_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use crate::git_history::tests::git;
+    use std::path::PathBuf;
 
     fn repo() -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
@@ -1418,6 +1435,12 @@ mod tests {
         assert!(!load(dir, &t, &flag()).unwrap_err().is_empty());
         t.commit = "--output=pwned".into();
         assert_eq!(load(dir, &t, &flag()).unwrap_err(), "Invalid commit id");
+        // A blob pair whose side is gone names that side.
+        let renamed = worktree(Stage::Staged, 'R', Some("gone.txt"), "x.txt");
+        assert_eq!(
+            load(dir, &renamed, &flag()).unwrap_err(),
+            "Git cannot resolve HEAD:gone.txt"
+        );
         let not_repo = tempfile::tempdir().unwrap();
         t.commit = "0".repeat(40);
         assert!(load(not_repo.path(), &t, &flag()).is_err());

@@ -17404,6 +17404,63 @@ mod tests {
             restored,
             (Some(target("src/two.rs")), Some(on_desk("~/my app")))
         );
+        // A Remote that is not in Settings: restored on it, and the window
+        // shows an error, never this PC's files. (Under test the seam's
+        // refusal comes before the Settings lookup; the "no Remote named"
+        // text itself is `git::ssh_wrap`'s, tested there.)
+        let gone = json.replace(r#""remote":"desk""#, r#""remote":"gone""#);
+        let mut back = WindowManager::new().as_desktop();
+        back.apply_workspace(&serde_json::from_str(&gone).unwrap(), &ctx);
+        let id = back.windows.iter().find(|w| w.is_project()).unwrap().id;
+        let child = back.project_child_mut(id).unwrap();
+        let view = child
+            .windows
+            .iter_mut()
+            .flat_map(|w| &mut w.tabs)
+            .find_map(|t| match &mut t.content {
+                Content::GitDiff(v) => Some(v),
+                _ => None,
+            })
+            .unwrap();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let begun = std::time::Instant::now();
+        while view.error().is_none() && begun.elapsed() < std::time::Duration::from_secs(10) {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| view.show(ui, rect, true, egui::Id::new("diff")),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(view.error(), Some(crate::remote_probe::UNDER_TEST));
+        assert_eq!(
+            view.site(),
+            Some(&crate::git_history::Site::Remote {
+                remote: "gone".into(),
+                dir: "~/my app".into(),
+            })
+        );
+    }
+
+    /// The `GitDiff` window snapshots in a captured workspace.
+    fn diff_snaps(json: &str) -> Vec<serde_json::Value> {
+        fn walk(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    if map.get("kind").and_then(|k| k.as_str()) == Some("GitDiff") {
+                        out.push(v.clone());
+                    }
+                    map.values().for_each(|v| walk(v, out));
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(&serde_json::from_str(json).unwrap(), &mut out);
+        out
     }
 
     // -----------------------------------------------------------------------
@@ -17730,6 +17787,10 @@ mod tests {
 
         let json = serde_json::to_string(&m.capture_workspace()).unwrap();
         assert!(json.contains("GitChanges") && json.contains(r#""stage":"unstaged""#));
+        // A Local diff saves what it did before Sites: no `on` key.
+        let snaps = diff_snaps(&json);
+        assert_eq!(snaps.len(), 1, "{json}");
+        assert!(snaps[0].get("on").is_none(), "{}", snaps[0]);
         let mut back = WindowManager::new().as_desktop();
         back.apply_workspace(&serde_json::from_str(&json).unwrap(), &ctx);
         let Content::Project(child) =
