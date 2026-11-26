@@ -12,10 +12,10 @@
 //! (`strip.rs`). Unpinned it follows the last focused terminal of its
 //! Project (`WindowManager`). A Remote has no watch and no timer: it re-reads
 //! when the window becomes active, on Refresh, and when an agent there goes
-//! idle. Its writes run there through the seam, at the Site each was
-//! started on. Delete, Add to .gitignore and Show in Explorer need this PC's
-//! files and are off there with a reason; so are Push and the Diff window,
-//! for now.
+//! idle. Its writes and pushes run there through the seam, at the Site each
+//! was started on. Delete, Add to .gitignore and Show in Explorer need this
+//! PC's files and are off there with a reason; so is the Diff window, for
+//! now.
 use super::commit::{self, CommitPanel, Limits, Scope, Write};
 use super::file_tree::{self, ChangedFile, FileTree, MenuItem, TreeEvent};
 use super::push::{self, PushDialog};
@@ -835,9 +835,9 @@ impl ChangesView {
         }
         self.recheck();
     }
-    /// This PC's directory while the Site is Local: what the push dialog
-    /// and Explorer use. `None` on a Remote, so neither runs there against
-    /// this PC. The git writes take the Site.
+    /// This PC's directory while the Site is Local: what Explorer uses.
+    /// `None` on a Remote, so it never opens this PC there. The git writes
+    /// and the push dialog take the Site.
     fn cwd(&self) -> Option<&Path> {
         local_dir(&self.site)
     }
@@ -1091,7 +1091,6 @@ impl ChangesView {
         let read = matches!(self.status, Some(Ok(_)));
         let limits = Limits {
             no_commit: (on_remote && !read).then_some(NOT_READ),
-            no_push: on_remote.then_some(commit::PUSH_LOCAL),
             warning: self.identity.warning(),
         };
         // The commit panel is pinned to the bottom; the tree takes the rest.
@@ -1116,10 +1115,12 @@ impl ChangesView {
                     self.again = true;
                 }
             }
+            // The panel is the shown Site's (a parked one is not polled), so
+            // the commit that asked for this push ran here.
             if outcome.push
-                && let Some(cwd) = local_dir(&self.site)
+                && let Some(site) = &self.site
             {
-                self.push = Some(PushDialog::open(panel.ctx(), cwd));
+                self.push = Some(PushDialog::open(panel.ctx(), site.clone()));
             }
             used
         };
@@ -1328,12 +1329,11 @@ impl ChangesView {
             // One push at a time; and none while a commit is landing, since
             // the dialog would list the outgoing commits without it.
             let can_push = !busy
-                && !remote
                 && !self.commit.pushing()
                 && self.push.is_none()
                 && status.branch.as_deref().is_some_and(|b| b != "(detached)");
             let hint = if remote {
-                commit::PUSH_LOCAL
+                "Review the outgoing commits, then push from the Remote with its own git setup"
             } else {
                 "Review the outgoing commits, then push"
             };
@@ -1419,8 +1419,8 @@ impl ChangesView {
         match clicked {
             Some((Bar::Add, _)) => add_now = true,
             Some((Bar::Push, _)) => {
-                if let Some(cwd) = self.cwd() {
-                    self.push = Some(PushDialog::open(ui.ctx(), cwd));
+                if let Some(site) = &self.site {
+                    self.push = Some(PushDialog::open(ui.ctx(), site.clone()));
                 }
             }
             Some((Bar::View, choice)) => {
@@ -2593,5 +2593,51 @@ mod tests {
             matches!(&view.status, Some(Err(_))),
             "the failure replaces it"
         );
+    }
+
+    /// A push started on a Remote belongs to it, as any write does: a Site
+    /// change while it runs neither redirects nor cancels it, Local never
+    /// hears of it, and its result waits on the Remote's own panel. Under
+    /// test the seam refuses the network, so that result is the refusal,
+    /// which proves the push went to the Remote and not to this checkout.
+    #[test]
+    fn a_running_push_keeps_its_site_across_a_site_change() {
+        let repo = repo();
+        git(repo.path(), &["remote", "add", "origin", "nowhere:repo"]);
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let local = git::Site::Local(repo.path().to_path_buf());
+        let target = push::target(&local, &flag()).unwrap();
+        let mut view = ChangesView::new(Some(repo.path().to_path_buf()));
+        view.follow = watch::Follow::off();
+        view.follow(on_box("~/app"));
+        view.start(&ctx, Write::Push(target));
+        assert!(view.commit.pushing(), "a Remote push starts");
+        view.follow(local.clone());
+        assert!(!view.commit.pushing() && view.commit.notice().is_none());
+        assert!(
+            view.kept[&on_box("~/app")].commit.pushing(),
+            "parked, still the Remote's"
+        );
+        for _ in 0..20 {
+            frame(&ctx, &mut view, true, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(view.commit.notice().is_none(), "Local never hears of it");
+        view.follow(on_box("~/app"));
+        let deadline = Instant::now() + crate::git_history::BACKGROUND_DEADLINE;
+        while view.commit.pushing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&ctx, &mut view, true, vec![]);
+        }
+        let notice = view.commit.notice().expect("the Remote's result");
+        assert!(notice.error, "{notice:?}");
+        assert!(notice.text.starts_with("Push failed: "), "{notice:?}");
+        assert!(
+            notice.text.ends_with(crate::remote_probe::UNDER_TEST),
+            "{notice:?}"
+        );
+        view.follow(local);
+        assert!(view.commit.notice().is_none(), "nor afterwards");
     }
 }

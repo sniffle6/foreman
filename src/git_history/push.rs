@@ -3,16 +3,20 @@
 //! or Cancel. One `Target` decides where: the dialog lists what goes there,
 //! and the push (a `commit::Write::Push` carrying that same Target) names
 //! both refs outright, so the two can never disagree.
+//!
+//! On a Remote both run there: the dialog's reads share one ssh
+//! (`git::Reads`), and the push uses whatever git there is set up with.
+//! Nothing of this PC's credentials goes along.
 use super::commit::{Job, READ_TIMEOUT, failure};
-use super::git::{self, GitError};
+use super::git::{self, GitError, Site};
 use eframe::egui;
-use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 /// Commits listed; the rest are counted as "more".
 const LISTED: usize = 200;
-/// Killing a push is harmless (no local lock), unlike a commit.
+/// Killing a push is harmless (no local lock), unlike a commit. On a
+/// Remote it only ends the wait: the push runs on there (see `MAY_LAND`).
 const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Where a push of the current branch goes: its upstream when it has one on
@@ -62,28 +66,34 @@ impl Target {
     }
 }
 
-/// Worker-only: where a push from `cwd` goes.
-pub(super) fn target(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<Target, String> {
-    let read = |args: &[&str]| {
-        git::output(
-            &git::Site::Local(cwd.into()),
-            args,
-            cancel,
-            64 * 1024,
-            READ_TIMEOUT,
-        )
-        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+/// Worker-only: where a push from `site` goes.
+#[cfg(test)]
+pub(super) fn target(site: &Site, cancel: &Arc<AtomicBool>) -> Result<Target, String> {
+    resolve(&mut git::Reads::new(site, cancel, READ_TIMEOUT))
+}
+
+/// Where a push goes, read through `reads`. Each read needs the one before,
+/// which is why they are `Reads`. A read that fails as git is an answer
+/// (no branch, no origin, no such ref); anything else (ssh, a cancel) ends
+/// it with its own text.
+fn resolve(reads: &mut git::Reads) -> Result<Target, String> {
+    let branch = match reads.ask(&["symbolic-ref", "--short", "-q", "HEAD"]) {
+        Ok(branch) => branch,
+        Err(GitError::Failed(_)) => {
+            return Err("Detached HEAD: check out a branch to push".to_owned());
+        }
+        Err(e) => return Err(e.to_string()),
     };
-    let branch = read(&["symbolic-ref", "--short", "-q", "HEAD"])
-        .map_err(|_| "Detached HEAD: check out a branch to push".to_owned())?;
     let local = format!("refs/heads/{branch}");
-    let upstream = read(&[
-        "for-each-ref",
-        "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
-        &local,
-    ])
-    .map_err(|e| format!("Cannot read the upstream: {e}"))?;
-    let fields: Vec<&str> = upstream.split('\0').collect();
+    // Unit separators, not NULs: on a Remote this answer is shell text.
+    let upstream = reads
+        .ask(&[
+            "for-each-ref",
+            "--format=%(upstream:remotename)%1f%(upstream:remoteref)%1f%(upstream)",
+            &local,
+        ])
+        .map_err(|e| format!("Cannot read the upstream: {e}"))?;
+    let fields: Vec<&str> = upstream.split('\u{1f}').collect();
     let (remote, remote_branch, tracking, tracked) = match fields[..] {
         [".", ..] => {
             return Err(
@@ -98,14 +108,24 @@ pub(super) fn target(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<Target, Str
             (names.0, names.1, tracking.to_owned(), true)
         }
         _ => {
-            read(&["remote", "get-url", "origin"]).map_err(|_| {
-                "This branch has no upstream and there is no remote named origin".to_owned()
-            })?;
+            match reads.ask(&["remote", "get-url", "origin"]) {
+                Ok(_) => {}
+                Err(GitError::Failed(_)) => {
+                    return Err(
+                        "This branch has no upstream and there is no remote named origin".into(),
+                    );
+                }
+                Err(e) => return Err(e.to_string()),
+            }
             let tracking = format!("refs/remotes/origin/{branch}");
             ("origin".to_owned(), branch.clone(), tracking, false)
         }
     };
-    let new = read(&["rev-parse", "--verify", "-q", &tracking]).is_err();
+    let new = match reads.ask(&["rev-parse", "--verify", "-q", &tracking]) {
+        Ok(_) => false,
+        Err(GitError::Failed(_)) => true,
+        Err(e) => return Err(e.to_string()),
+    };
     Ok(Target {
         branch,
         remote,
@@ -121,26 +141,50 @@ pub(super) fn target(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<Target, Str
 pub(super) const RETRY: &str =
     "The commit already landed; push it again from Push… in the toolbar above the changes";
 
-/// Worker-only: push `target`, exactly as the dialog showed it. `cancel`
-/// kills the push and its whole process tree; so does `PUSH_TIMEOUT`.
+/// What follows every push on a Remote that stopped without an answer:
+/// killing the local ssh does not stop git there (the spec's experiment 2:
+/// the push carried on and landed).
+pub(super) const MAY_LAND: &str = "It may still complete on the Remote: open Push… again \
+     in a minute to see whether anything is left to push";
+
+/// Worker-only: push `target` at `site`, exactly as the dialog showed it.
+/// `cancel` kills the push and its whole process tree; so does
+/// `PUSH_TIMEOUT`. On a Remote that tree is the local ssh, so either only
+/// stops the wait.
 pub(super) fn push(
-    cwd: &Path,
+    site: &Site,
     target: &Target,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let args = target.push_args();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match git::write(
-        &git::Site::Local(cwd.into()),
-        &args,
-        None,
-        Some(cancel),
-        Some(PUSH_TIMEOUT),
-    ) {
+    let result = git::write(site, &args, None, Some(cancel), Some(PUSH_TIMEOUT));
+    pushed(target, matches!(site, Site::Remote { .. }), result)
+}
+
+/// The notice for a push's result, from the same text on both Sites but
+/// for a stop without an answer: on a Remote that push may still land.
+fn pushed(
+    target: &Target,
+    remote: bool,
+    result: Result<String, GitError>,
+) -> Result<String, String> {
+    match result {
         Ok(_) => Ok(format!("Pushed {} → {}", target.branch, target.label())),
         Err(GitError::Failed(text)) if rejected(&text) => Err(format!(
             "Push REJECTED: the remote has commits this branch does not. \
              Pull (or rebase), then push again.\n{text}"
+        )),
+        Err(GitError::TimedOut) if remote => Err(format!(
+            "Stopped waiting for the push after {} minutes. {MAY_LAND}",
+            PUSH_TIMEOUT.as_secs() / 60
+        )),
+        Err(GitError::Cancelled) if remote => {
+            Err(format!("Stopped waiting for the push. {MAY_LAND}"))
+        }
+        // The keep-alive ending a dead link lands here too.
+        Err(e @ GitError::Ssh(_)) => Err(format!(
+            "The connection to the Remote failed during the push. {MAY_LAND}\n{e}"
         )),
         Err(GitError::TimedOut) => Err(format!(
             "The push timed out after {} minutes. {RETRY}",
@@ -165,20 +209,20 @@ pub(super) struct Outgoing {
 }
 
 /// Worker-only: the target and the commits a push would send there.
-pub(super) fn outgoing(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<Outgoing, String> {
-    let target = target(cwd, cancel)?;
+pub(super) fn outgoing(site: &Site, cancel: &Arc<AtomicBool>) -> Result<Outgoing, String> {
+    read_outgoing(git::Reads::new(site, cancel, READ_TIMEOUT))
+}
+
+/// [`outgoing`] over any `Reads`: on a Remote, one connection for all of it.
+fn read_outgoing(mut reads: git::Reads) -> Result<Outgoing, String> {
+    let target = resolve(&mut reads)?;
     let count = format!("-n{}", LISTED + 1);
     let range = target.outgoing_range();
     let mut args = vec!["log", "--no-color", "--format=%h%x1f%s", &count];
     args.extend(range.iter().map(String::as_str));
-    let log = git::output(
-        &git::Site::Local(cwd.into()),
-        &args,
-        cancel,
-        1 << 20,
-        READ_TIMEOUT,
-    )
-    .map_err(|e| format!("Cannot read the outgoing commits: {e}"))?;
+    let log = reads
+        .last(&args, 1 << 20)
+        .map_err(|e| format!("Cannot read the outgoing commits: {e}"))?;
     let mut commits: Vec<(String, String)> = String::from_utf8_lossy(&log)
         .lines()
         .filter_map(|l| l.split_once('\u{1f}'))
@@ -205,10 +249,11 @@ pub(super) struct PushDialog {
     outgoing: Option<Result<Outgoing, String>>,
 }
 impl PushDialog {
-    pub(super) fn open(ctx: &egui::Context, cwd: &Path) -> Self {
-        let cwd = cwd.to_path_buf();
+    /// Read what a push at `site` would send. Dropping the dialog cancels
+    /// the read (on a Remote, its one ssh).
+    pub(super) fn open(ctx: &egui::Context, site: Site) -> Self {
         Self {
-            load: Some(Job::start(ctx, move |cancel| outgoing(&cwd, cancel))),
+            load: Some(Job::start(ctx, move |cancel| outgoing(&site, cancel))),
             outgoing: None,
         }
     }
@@ -330,9 +375,20 @@ impl PushDialog {
 mod tests {
     use super::*;
     use crate::git_history::tests::git;
+    use std::path::Path;
 
     fn never() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
+    }
+    // The Local Site of `dir`, so the tests from before Sites read as they did.
+    fn outgoing(dir: &Path, cancel: &Arc<AtomicBool>) -> Result<Outgoing, String> {
+        super::outgoing(&Site::Local(dir.into()), cancel)
+    }
+    fn target(dir: &Path, cancel: &Arc<AtomicBool>) -> Result<Target, String> {
+        super::target(&Site::Local(dir.into()), cancel)
+    }
+    fn push(dir: &Path, target: &Target, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+        super::push(&Site::Local(dir.into()), target, cancel)
     }
     /// A repo whose one commit is `first`, and an empty bare remote (not yet
     /// added). The commit's dates are pinned, so the same `first` is always
@@ -456,5 +512,226 @@ mod tests {
         let t = target(two.path(), &never()).unwrap();
         let err = push(two.path(), &t, &never()).unwrap_err();
         assert!(err.starts_with("Push REJECTED"), "{err}");
+    }
+
+    fn on_box() -> Site {
+        Site::Remote {
+            remote: "box".into(),
+            dir: "~/app".into(),
+        }
+    }
+
+    /// The push a Remote runs, as the exact script: both refs named, `-u`
+    /// only to set an upstream, and nothing about credentials, which stay
+    /// whatever git on the Remote has.
+    #[test]
+    fn the_push_reaches_a_remote_as_its_exact_script() {
+        const HEAD: &str = "cd -- \"$HOME\"/'app' || exit 1\nexport GIT_TERMINAL_PROMPT=0\n";
+        let target = |branch: &str, remote: &str, onto: &str, tracked| Target {
+            branch: branch.into(),
+            remote: remote.into(),
+            remote_branch: onto.into(),
+            tracking: format!("refs/remotes/{remote}/{onto}"),
+            tracked,
+            new: !tracked,
+        };
+        let cases = [
+            (
+                target("main", "origin", "main", true),
+                "exec git --no-pager 'push' 'origin' 'refs/heads/main:refs/heads/main'\n",
+            ),
+            (
+                target("feat/it's", "origin", "feat/it's", false),
+                "exec git --no-pager 'push' '-u' 'origin' 'refs/heads/feat/it'\\''s:refs/heads/feat/it'\\''s'\n",
+            ),
+            (
+                target("topic", "upstream", "main", true),
+                "exec git --no-pager 'push' 'upstream' 'refs/heads/topic:refs/heads/main'\n",
+            ),
+        ];
+        for (target, want) in cases {
+            let args = target.push_args();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let script = git::write_script("~/app", &args);
+            assert_eq!(script, format!("{HEAD}{want}"), "{target:?}");
+            assert!(!script.contains("credential"));
+        }
+    }
+
+    /// The dialog's reads on a Remote, run for real: the Remote's script
+    /// under a local `sh` (standing in for ssh) with a `git` that logs each
+    /// command and then runs the real one. Every scenario reads the same
+    /// target and commits as the Local read of the same repository, and
+    /// these are the exact commands it ran, all over the one link. Skips
+    /// when `sh` is not on PATH.
+    #[test]
+    fn the_dialog_reads_over_one_link_exactly_as_it_reads_locally() {
+        let have_sh = std::process::Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !have_sh {
+            eprintln!("skipped: no sh");
+            return;
+        }
+        let (repo, _remote, url) = repo_and_remote("one");
+        let dir = repo.path();
+        let home = dir.parent().unwrap().to_string_lossy().replace('\\', "/");
+        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let log = tempfile::tempdir().unwrap();
+        let log = log.path().join("git.log");
+        let over_sh = |cancel: &Arc<AtomicBool>| {
+            let _ = std::fs::remove_file(&log);
+            let script = git::dialogue_script(&format!("~/{leaf}"));
+            let exec = "exec git --no-pager \"$@\" </dev/null; fi";
+            assert_eq!(script.matches(exec).count(), 1);
+            let script = script.replace(exec, "git --no-pager \"$@\" </dev/null; exit $?; fi");
+            let fake = "git() { printf '%s\\n' \"$*\" >> \"$GITLOG\"; command git \"$@\"; }\n";
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", &crate::remote::posix_line(&format!("{fake}{script}"))])
+                .env("HOME", &home)
+                .env("GITLOG", log.to_string_lossy().replace('\\', "/"));
+            let read = read_outgoing(git::Reads::over(cmd, cancel, READ_TIMEOUT));
+            let ran = std::fs::read_to_string(&log).unwrap_or_default();
+            (read, ran)
+        };
+        let same = |want: &[&str]| {
+            let (there, ran) = over_sh(&never());
+            assert_eq!(there, outgoing(dir, &never()));
+            let want: Vec<String> = want.iter().map(|c| format!("--no-pager {c}")).collect();
+            assert_eq!(ran.lines().collect::<Vec<_>>(), want);
+            there
+        };
+        const BRANCH: &str = "symbolic-ref --short -q HEAD";
+        const UPSTREAM: &str = "for-each-ref --format=%(upstream:remotename)%1f%(upstream:remoteref)%1f%(upstream) refs/heads/main";
+        const ORIGIN: &str = "remote get-url origin";
+        const LOG: &str = "log --no-color --format=%h%x1f%s -n201";
+        // No origin: the read stops there, with Local's words.
+        let err = same(&[BRANCH, UPSTREAM, ORIGIN]).unwrap_err();
+        assert!(err.contains("no remote named origin"), "{err}");
+        // A branch to publish.
+        git(dir, &["remote", "add", "origin", &url]);
+        let first = same(&[
+            BRANCH,
+            UPSTREAM,
+            ORIGIN,
+            "rev-parse --verify -q refs/remotes/origin/main",
+            &format!("{LOG} refs/heads/main --not --remotes=origin"),
+        ])
+        .unwrap();
+        assert!(first.target.new && !first.target.tracked);
+        assert_eq!(first.commits.len(), 1);
+        // Tracked, one commit ahead.
+        git(dir, &["push", "-q", "-u", "origin", "main"]);
+        git(dir, &["commit", "--allow-empty", "-m", "two"]);
+        let ahead = same(&[
+            BRANCH,
+            UPSTREAM,
+            "rev-parse --verify -q refs/remotes/origin/main",
+            &format!("{LOG} refs/remotes/origin/main..refs/heads/main"),
+        ])
+        .unwrap();
+        assert!(!ahead.target.new && ahead.target.tracked);
+        assert_eq!(ahead.commits.len(), 1);
+        assert_eq!(ahead.commits[0].1, "two");
+        // Detached: one read, then the dialog's own words.
+        git(dir, &["checkout", "-q", "--detach"]);
+        let err = same(&[BRANCH]).unwrap_err();
+        assert!(err.starts_with("Detached HEAD"), "{err}");
+        // A cancel ends it before anything starts.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let (read, ran) = over_sh(&cancelled);
+        assert_eq!(read.unwrap_err(), "Git cancelled");
+        assert_eq!(ran, "");
+    }
+
+    /// From a Remote, the dialog and the push go to the seam (which under
+    /// test refuses the network), never to this PC's checkout.
+    #[test]
+    fn on_a_remote_the_dialog_and_the_push_go_to_the_seam() {
+        let ctx = egui::Context::default();
+        let mut dialog = PushDialog::open(&ctx, on_box());
+        let deadline = std::time::Instant::now() + crate::git_history::BACKGROUND_DEADLINE;
+        while dialog.outgoing.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                dialog.show(ui.ctx(), egui::Id::new("push-test"));
+            });
+        }
+        match &dialog.outgoing {
+            Some(Err(e)) => assert!(e.ends_with(crate::remote_probe::UNDER_TEST), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        let target = Target {
+            branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "main".into(),
+            tracking: "refs/remotes/origin/main".into(),
+            tracked: true,
+            new: false,
+        };
+        let err = super::push(&on_box(), &target, &never()).unwrap_err();
+        assert!(err.starts_with("Push failed: "), "{err}");
+        assert!(err.ends_with(crate::remote_probe::UNDER_TEST), "{err}");
+    }
+
+    /// A push that stops without an answer on a Remote may still land
+    /// there, and its notice says so; locally the words are as before. A
+    /// push git refused reads the same on both Sites.
+    #[test]
+    fn a_push_stopped_on_a_remote_says_it_may_still_land() {
+        let target = Target {
+            branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "main".into(),
+            tracking: "refs/remotes/origin/main".into(),
+            tracked: true,
+            new: false,
+        };
+        let say = |remote, e| pushed(&target, remote, Err(e)).unwrap_err();
+        let stopped = say(true, GitError::TimedOut);
+        assert_eq!(
+            stopped,
+            format!("Stopped waiting for the push after 5 minutes. {MAY_LAND}")
+        );
+        assert_eq!(
+            say(true, GitError::Cancelled),
+            format!("Stopped waiting for the push. {MAY_LAND}")
+        );
+        let dead = say(
+            true,
+            GitError::Ssh("Timeout, server box not responding.".into()),
+        );
+        assert_eq!(
+            dead,
+            format!(
+                "The connection to the Remote failed during the push. {MAY_LAND}\n\
+                 Timeout, server box not responding."
+            )
+        );
+        assert_eq!(
+            say(false, GitError::TimedOut),
+            format!("The push timed out after 5 minutes. {RETRY}")
+        );
+        assert_eq!(
+            say(false, GitError::Cancelled),
+            format!("Push cancelled. {RETRY}")
+        );
+        let auth = "remote: Invalid username or token.\nfatal: Authentication failed";
+        for remote in [false, true] {
+            assert_eq!(
+                say(remote, GitError::Failed(auth.into())),
+                format!("Push failed:\n{auth}")
+            );
+            let refused = say(
+                remote,
+                GitError::Failed(" ! [rejected] main (fetch first)".into()),
+            );
+            assert!(refused.starts_with("Push REJECTED"), "{refused}");
+            assert_eq!(
+                pushed(&target, remote, Ok(String::new())).unwrap(),
+                "Pushed main → origin/main"
+            );
+        }
     }
 }

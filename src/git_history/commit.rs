@@ -36,15 +36,17 @@ const NOTICE_LINES: f32 = 5.0;
 /// The push slot's spinner text and its Cancel hint.
 const PUSHING: &str = "Pushing…";
 const CANCEL_PUSH: &str = "Stop the push; the commit stays and can be pushed again";
+/// On a Remote the same control only ends the wait: killing the local ssh
+/// leaves git there running (the spec's experiment 2), so it is not Cancel.
+const STOP_WAITING: &str = "Stop waiting";
+const STOP_WAITING_HINT: &str =
+    "Stop waiting for the push. Git on the Remote keeps going, so it may still land there";
 
 /// Why each local-only write is off on a Remote. The menu says these, and
 /// `run` refuses with them, so no route reaches this PC's files from there.
 pub(super) const DELETE_LOCAL: &str =
     "Delete moves files to this PC's Recycle Bin: not on a Remote";
 pub(super) const IGNORE_LOCAL: &str = "Edits .gitignore through this PC's files: not on a Remote";
-/// Why Push and Commit and Push… are off on a Remote, for now.
-pub(super) const PUSH_LOCAL: &str =
-    "Push from a Remote is not built yet: push from a terminal there";
 
 const AI_RULES: &str = "You write Git commit messages. Reply with ONLY the commit \
 message as plain text: a subject line of at most 72 characters, then optionally a \
@@ -211,8 +213,8 @@ fn over_paths(site: &Site, step: &Step) -> Result<String, GitError> {
 }
 
 /// This PC's directory at a Local `site`. On a Remote, `why` the write
-/// cannot run there: Delete, Add to .gitignore and push take a local path,
-/// and only this hands them one.
+/// cannot run there: Delete and Add to .gitignore take a local path, and
+/// only this hands them one.
 fn this_pc<'a>(site: &'a Site, why: &str) -> Result<&'a Path, String> {
     match site {
         Site::Local(cwd) => Ok(cwd),
@@ -234,11 +236,7 @@ pub(super) fn run(site: &Site, write: &Write, cancel: &Arc<AtomicBool>) -> Repor
         Write::Ignore(paths) => {
             return Report::new(this_pc(site, IGNORE_LOCAL).and_then(|cwd| ignore(cwd, paths)));
         }
-        Write::Push(target) => {
-            return Report::new(
-                this_pc(site, PUSH_LOCAL).and_then(|cwd| push::push(cwd, target, cancel)),
-            );
-        }
+        Write::Push(target) => return Report::new(push::push(site, target, cancel)),
     };
     let mut out = String::new();
     for (ran, step) in steps(write).iter().enumerate() {
@@ -598,6 +596,23 @@ struct Running {
     doing: Option<&'static str>,
 }
 
+/// The push in flight, and whether it runs on a Remote, where stopping it
+/// only stops the wait.
+struct Pushing {
+    job: Job<Report>,
+    remote: bool,
+}
+impl Pushing {
+    /// The stop control: its button, its menu entry and its hint.
+    fn stop(&self) -> (&'static str, &'static str, &'static str) {
+        if self.remote {
+            (STOP_WAITING, "Stop waiting for the push", STOP_WAITING_HINT)
+        } else {
+            ("Cancel", "Cancel push", CANCEL_PUSH)
+        }
+    }
+}
+
 /// What the next commit takes, as the Changes window sees it.
 #[derive(Default)]
 pub(super) struct Scope {
@@ -623,8 +638,6 @@ pub(super) struct Limits<'a> {
     /// whose working tree has not been read (or failed to read), so the
     /// window cannot show what a commit would take.
     pub(super) no_commit: Option<&'a str>,
-    /// Why Commit and Push… is off here; Commit itself still works.
-    pub(super) no_push: Option<&'a str>,
     /// A warning over the message box that blocks nothing: a Remote whose
     /// git has no name or email.
     pub(super) warning: Option<&'a str>,
@@ -649,8 +662,8 @@ pub(super) struct CommitPanel {
     /// The one write holding the index, if any.
     write: Option<Running>,
     /// The one push in flight, if any: takes no lock, so it runs beside a
-    /// write. Dropping it cancels (kills) the push.
-    push: Option<Job<Report>>,
+    /// write. Dropping it cancels (kills) the push, or on a Remote its ssh.
+    push: Option<Pushing>,
     ai: Option<Job<Result<String, String>>>,
     /// Amend was ticked over a blank message: the last one, loading.
     last: Option<Job<Result<String, String>>>,
@@ -684,12 +697,13 @@ impl CommitPanel {
         if taken || write.is_empty() {
             return false;
         }
+        let remote = matches!(site, Site::Remote { .. });
         let site = site.clone();
         self.notice = None;
         let doing = write.doing();
         let job = Job::start(ctx, move |cancel| run(&site, &write, cancel));
         if is_push {
-            self.push = Some(job);
+            self.push = Some(Pushing { job, remote });
         } else {
             self.write = Some(Running { job, doing });
         }
@@ -698,13 +712,18 @@ impl CommitPanel {
     /// Kill a running push. Its reply never arrives (the job is gone), so
     /// the notice is written here. Returns whether there was one to kill;
     /// then the status wants a re-read, since the remote may have taken
-    /// the push before the kill landed.
+    /// the push before the kill landed. On a Remote the kill stops only the
+    /// wait, and the notice says the push may still land.
     fn cancel_push(&mut self) -> bool {
-        let was = self.push.take().is_some();
-        if was {
-            self.notice = Some(Report::new(Ok(format!("Push cancelled. {}", push::RETRY))));
-        }
-        was
+        let Some(pushing) = self.push.take() else {
+            return false;
+        };
+        self.notice = Some(Report::new(Ok(if pushing.remote {
+            format!("Stopped waiting for the push. {}", push::MAY_LAND)
+        } else {
+            format!("Push cancelled. {}", push::RETRY)
+        })));
+        true
     }
     fn start_draft(&mut self, ctx: &egui::Context, site: Site, paths: Option<Vec<String>>) {
         let settings = crate::config::live(ctx);
@@ -735,7 +754,7 @@ impl CommitPanel {
         }
         // A push moves refs/remotes: re-read, whether or not the watch
         // also noticed.
-        if let Some(reply) = self.push.as_ref().and_then(Job::poll) {
+        if let Some(reply) = self.push.as_ref().and_then(|p| p.job.poll()) {
             self.push = None;
             outcome.wrote = true;
             self.notice = Some(reply.unwrap_or_else(stopped));
@@ -815,6 +834,8 @@ impl CommitPanel {
         let writing = self.write.is_some();
         let doing = self.write.as_ref().and_then(|w| w.doing);
         let pushing = self.push.is_some();
+        // Cancel locally; on a Remote, Stop waiting.
+        let stop = self.push.as_ref().map(Pushing::stop);
         // Amend with nothing picked rewrites just the message.
         let something = scope.files > 0 || amend;
         let ready = site.is_some()
@@ -844,7 +865,7 @@ impl CommitPanel {
         };
         let provider = crate::config::live(ui.ctx()).title_provider;
         let can_draft = site.is_some() && scope.files > 0 && !writing;
-        let can_push = ready && limits.no_push.is_none();
+        let can_push = ready;
         let draft_hint = format!(
             "Draft a message from the diff of {what} with {} (Settings: session-title provider). Replaces the text below.",
             ai_oneshot::program(provider)
@@ -866,8 +887,8 @@ impl CommitPanel {
             if let Some(doing) = doing {
                 need += spinner + text(doing) + gap;
             }
-            if pushing {
-                need += spinner + text(PUSHING) + gap + button("Cancel");
+            if let Some((label, _, _)) = stop {
+                need += spinner + text(PUSHING) + gap + button(label);
             }
             need += if self.ai.is_some() {
                 button("Cancel") + spinner + text("Writing message…")
@@ -920,21 +941,16 @@ impl CommitPanel {
                     choices: vec![],
                 };
                 let ai = self.ai.is_some();
-                let why_push = limits.no_push.filter(|_| ready).unwrap_or(why);
                 let mut tools = vec![
-                    tool(
-                        push_label,
-                        if can_push { &ok_push } else { why_push },
-                        can_push,
-                    ),
+                    tool(push_label, if can_push { &ok_push } else { why }, can_push),
                     if ai {
                         tool("Cancel", "Stop writing the message", true)
                     } else {
                         tool("AI message", &draft_hint, can_draft)
                     },
                 ];
-                if pushing {
-                    tools.push(tool("Cancel push", CANCEL_PUSH, true));
+                if let Some((_, entry, tip)) = stop {
+                    tools.push(tool(entry, tip, true));
                 }
                 match toolbar::overflow(&more, &tools) {
                     Some(0) => commit = Some(true),
@@ -951,21 +967,17 @@ impl CommitPanel {
                 return;
             }
             let push = ui.add_enabled(can_push, egui::Button::new(push_label));
-            let push = match limits.no_push {
-                Some(no) if ready => push.on_disabled_hover_text(no),
-                _ => hint(push, &ok_push),
-            };
-            if push.clicked() {
+            if hint(push, &ok_push).clicked() {
                 commit = Some(true);
             }
             if let Some(doing) = doing {
                 ui.spinner();
                 ui.label(egui::RichText::new(doing).color(th.dim));
             }
-            if pushing {
+            if let Some((label, _, tip)) = stop {
                 ui.spinner();
                 ui.label(egui::RichText::new(PUSHING).color(th.dim));
-                if ui.button("Cancel").on_hover_text(CANCEL_PUSH).clicked() {
+                if ui.button(label).on_hover_text(tip).clicked() {
                     outcome.wrote |= self.cancel_push();
                 }
             }
@@ -1040,7 +1052,6 @@ impl CommitPanel {
         }
         if let (Some(push), Some(site)) = (commit, site)
             && limits.no_commit.is_none()
-            && !(push && limits.no_push.is_some())
         {
             let write = Write::Commit {
                 message: self.message.clone(),
@@ -1296,7 +1307,10 @@ mod tests {
             );
             assert!(report.committed && report.push, "{report:?}");
             let never = Arc::new(AtomicBool::new(false));
-            run(dir, &Write::Push(push::target(dir, &never).unwrap()))
+            run(
+                dir,
+                &Write::Push(push::target(&Site::Local(dir.into()), &never).unwrap()),
+            )
         };
         let one = repo();
         git(one.path(), &["remote", "add", "origin", &url]);
@@ -1406,7 +1420,7 @@ mod tests {
     fn a_cancelled_push_takes_its_whole_process_tree_with_it() {
         let hang = hanging_push();
         let dir = hang.repo.path().to_path_buf();
-        let target = push::target(&dir, &never()).unwrap();
+        let target = push::target(&Site::Local(dir.clone()), &never()).unwrap();
         let cancel = never();
         let flag = cancel.clone();
         let worker =
@@ -1463,7 +1477,7 @@ mod tests {
         let hang = hanging_push();
         let dir = hang.repo.path();
         let ctx = egui::Context::default();
-        let target = push::target(dir, &never()).unwrap();
+        let target = push::target(&Site::Local(dir.into()), &never()).unwrap();
         let mut panel = CommitPanel::new();
         let site = Site::Local(dir.into());
         assert!(panel.start(&ctx, &site, Write::Push(target.clone())));
@@ -1799,10 +1813,10 @@ mod tests {
         assert_eq!(stored(&dir), stored(twin.path()));
     }
 
-    /// On a Remote, Delete, Add to .gitignore and push refuse with their
-    /// reason before anything runs: they take this PC's path only from a
-    /// Local Site. The git writes go to the seam instead, which under test
-    /// refuses the network.
+    /// On a Remote, Delete and Add to .gitignore refuse with their reason
+    /// before anything runs: they take this PC's path only from a Local
+    /// Site. The git writes and the push go to the seam instead, which under
+    /// test refuses the network.
     #[test]
     fn on_a_remote_the_local_only_writes_refuse_and_the_rest_go_there() {
         let site = on_box();
@@ -1832,6 +1846,16 @@ mod tests {
         let report = commit_on(&site, "m", &["notes.txt"]);
         assert!(report.error && !report.committed, "{report:?}");
         assert!(report.text.starts_with("Commit failed: "), "{report:?}");
+        let repo = repo();
+        git(repo.path(), &["remote", "add", "origin", "nowhere:repo"]);
+        let target = push::target(&Site::Local(repo.path().into()), &never()).unwrap();
+        let report = super::run(&site, &Write::Push(target), &never());
+        assert!(report.error, "{report:?}");
+        assert!(report.text.starts_with("Push failed: "), "{report:?}");
+        assert!(
+            report.text.ends_with(crate::remote_probe::UNDER_TEST),
+            "{report:?}"
+        );
         // The AI draft reads through the seam too, never this PC's files.
         let drafted = draft_prompt(&site, Some(&paths), &never());
         assert!(
@@ -1975,5 +1999,44 @@ mod tests {
             "{report:?}"
         );
         assert!(git(dir, &["status", "--porcelain"]).contains("?? fresh.txt"));
+    }
+
+    /// A push in flight on a Remote is stopped by Stop waiting, not Cancel,
+    /// and the notice after it says the push may still land there; a Local
+    /// push keeps Cancel and its words. Either way the window re-reads.
+    #[test]
+    fn on_a_remote_the_push_control_only_stops_the_wait() {
+        let ctx = egui::Context::default();
+        let hang = |remote| Pushing {
+            job: Job::start(&ctx, |c: &Arc<AtomicBool>| {
+                while !c.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Report::new(Ok(String::new()))
+            }),
+            remote,
+        };
+        for (remote, label, notice) in [
+            (
+                true,
+                STOP_WAITING,
+                format!("Stopped waiting for the push. {}", push::MAY_LAND),
+            ),
+            (false, "Cancel", format!("Push cancelled. {}", push::RETRY)),
+        ] {
+            let mut panel = CommitPanel::new();
+            panel.push = Some(hang(remote));
+            let (button, entry, _) = panel.push.as_ref().unwrap().stop();
+            assert_eq!(button, label);
+            assert_eq!(entry.contains("Cancel"), !remote, "{entry}");
+            assert!(panel.cancel_push(), "a push to stop");
+            assert!(!panel.pushing());
+            assert_eq!(
+                panel.notice().map(|n| n.text.as_str()),
+                Some(notice.as_str())
+            );
+            assert!(!panel.cancel_push(), "nothing left to stop");
+        }
+        assert!(STOP_WAITING_HINT.contains("may still land"));
     }
 }

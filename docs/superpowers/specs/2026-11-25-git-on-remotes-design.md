@@ -215,7 +215,12 @@ per command, nearly all of it the connect. So:
 
 - A refresh must stay one command. If the Changes read is more than one
   `git` call today, they are joined into one script on a Remote.
-- The push dialog's reads are joined the same way.
+- The push dialog's reads are joined too, but not as fixed probes: each
+  needs the one before (the branch, then its upstream, then the range to
+  log), so `git::output_probed` cannot carry them. `git::Reads` runs one
+  ssh whose script reads one git command at a time from stdin and answers
+  it on stdout, and exits when stdin closes. Not the rejected helper: it
+  lives for one dialog read and nothing stays on the Remote.
 - Nothing on a Remote runs per frame, per keystroke or on hover.
 - The window shows that a read is in flight; half a second with no sign of
   life reads as broken.
@@ -333,6 +338,26 @@ Experiment 2, the remote git survives:
   and the push was silent while it waited. A push that is writing progress
   when the pipe closes may die on the write. That makes the outcome
   "sometimes cancelled", which is still not something to call Cancel.
+
+## Results, 2026-11-26, the push dialog's read over one link
+
+Same Remote and client as experiment 1, in a throwaway repository under
+`/tmp` (since removed). The script was a Python port of
+`git::dialogue_script`, the text its test pins, driven with byte pipes,
+writing each request only after reading the answer to the one before.
+
+- `/bin/sh` there is dash. Each answer arrived as soon as its request was
+  sent: nothing waited for stdin to close, so dash's `printf` is not held
+  back and Windows OpenSSH forwards stdin as it is written.
+- A new branch (four reads, then the log) took 0.24 s in all and a tracked
+  one (three, then the log) 0.35 s; a bare connect was 0.32 s. Every read
+  after the first cost 2 to 8 ms. One connect per dialog open, as wanted.
+- A directory that is not there: exit 1 and dash's `can't cd` on stderr,
+  which the dialog shows.
+
+Not run: the foreman binary itself against the Remote, and a real `git
+push` from it. The push is a plain `git::write`, the same script shape
+experiment 3's commit ran; its "stop waiting" wording rests on experiment 2.
 
 ## Experiments that gate the build
 
