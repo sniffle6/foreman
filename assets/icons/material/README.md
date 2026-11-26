@@ -23,6 +23,7 @@ rasterized by `src/icons.rs`.
 | `unfold_less.svg` | Collapse All |
 | `chevron_right.svg` | the ">" overflow button |
 | `more_horiz.svg` | the ⋯ button the commit row reuses |
+| `push_pin.svg` | the Site strip's pin |
 
 Each file is the upstream SVG (viewBox `0 -960 960 960`) with one change:
 `fill="#ffffff"` on its `<path>`. `icons.rs` rasterizes a white silhouette

@@ -7,13 +7,20 @@
 //! refreshes; without one, becoming active does. The tree's context menu
 //! (`menu`) acts on the selection; the writes and the commit panel are
 //! `commit.rs`, the push dialog `push.rs`.
+//!
+//! The window shows one Site (`CONTEXT.md`), named by the strip on top
+//! (`strip.rs`). Unpinned it follows the last focused terminal of its
+//! Project (`WindowManager`). A Remote has no watch and no timer: it re-reads
+//! when the window becomes active, on Refresh, and when an agent there goes
+//! idle. It is read-only for now: every write and the Diff window are off.
 use super::commit::{CommitPanel, Scope, Write};
 use super::file_tree::{self, ChangedFile, FileTree, MenuItem, TreeEvent};
 use super::push::{self, PushDialog};
+use super::strip::{self, Strip};
 use super::toolbar::{self, Choice, Glyph, Tool};
 use super::{DiffTarget, HistoryAct, Stage, git, watch};
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -29,7 +36,6 @@ const REFOCUS_DEBOUNCE: Duration = Duration::from_secs(1);
 /// What a toolbar button does.
 #[derive(Clone, Copy, PartialEq)]
 enum Bar {
-    Refresh,
     Add,
     Push,
     /// The eye: a chooser, so its click carries which view.
@@ -164,49 +170,62 @@ fn parse_status(bytes: &[u8]) -> Result<Parsed, String> {
     Ok(parsed)
 }
 
+const STATUS: [&str; 6] = [
+    "status",
+    "--porcelain=v2",
+    "-z",
+    "--branch",
+    "--untracked-files=all",
+    "--find-renames",
+];
+
+/// What the window says for a failed read. ssh's own failure and a Site
+/// that cannot run git are shown as they are.
+fn read_error(e: git::GitError) -> String {
+    match e {
+        git::GitError::TooLarge => "Git status exceeds the 32 MiB display limit".to_owned(),
+        git::GitError::Failed(stderr) => format!("Cannot read the working tree: {stderr}"),
+        other => other.to_string(),
+    }
+}
+
 /// Worker-only: read the status and build the sectioned tree. `Ok(None)` when
 /// nothing changed since `unchanged`, so the shown tree is kept as is.
-/// `git_dir` is found on the first read and reused, so the merge check is
-/// one stat, not another Git spawn.
+/// Locally `git_dir` is found on the first read and reused, so the merge
+/// check is one stat, not another Git spawn. On a Remote the whole read is
+/// one `ssh`: the merge question rides along with the status.
 fn load(
-    cwd: &Path,
+    site: &git::Site,
     cancel: &Arc<AtomicBool>,
     unchanged: Option<u64>,
     flat: bool,
     git_dir: &mut Option<PathBuf>,
 ) -> Result<Option<Status>, String> {
-    let read = |args: &[&str], cap| {
-        git::output(
-            &git::Site::Local(cwd.into()),
-            args,
-            cancel,
-            cap,
-            Duration::from_secs(30),
-        )
-        .map_err(|e| match e {
-            git::GitError::TooLarge => "Git status exceeds the 32 MiB display limit".to_owned(),
-            git::GitError::Failed(stderr) => format!("Cannot read the working tree: {stderr}"),
-            other => other.to_string(),
-        })
+    let timeout = Duration::from_secs(30);
+    let (bytes, merging) = match site {
+        git::Site::Local(_) => {
+            let read = |args: &[&str], cap| {
+                git::output(site, args, cancel, cap, timeout).map_err(read_error)
+            };
+            if git_dir.is_none() {
+                let dir = read(&["rev-parse", "--absolute-git-dir"], 64 * 1024)?;
+                *git_dir = Some(PathBuf::from(String::from_utf8_lossy(&dir).trim()));
+            }
+            let bytes = read(&STATUS, 32 << 20)?;
+            let merging = git_dir
+                .as_ref()
+                .is_some_and(|d| d.join("MERGE_HEAD").exists());
+            (bytes, merging)
+        }
+        // The git dir there is a path on the Remote, never stat'ed here.
+        git::Site::Remote { .. } => {
+            let merge: &[&str] = &["rev-parse", "-q", "--verify", "MERGE_HEAD"];
+            let (answers, bytes) =
+                git::output_probed(site, &[merge], &STATUS, cancel, 32 << 20, timeout)
+                    .map_err(read_error)?;
+            (bytes, answers[0].is_some())
+        }
     };
-    if git_dir.is_none() {
-        let dir = read(&["rev-parse", "--absolute-git-dir"], 64 * 1024)?;
-        *git_dir = Some(PathBuf::from(String::from_utf8_lossy(&dir).trim()));
-    }
-    let bytes = read(
-        &[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-            "--untracked-files=all",
-            "--find-renames",
-        ],
-        32 << 20,
-    )?;
-    let merging = git_dir
-        .as_ref()
-        .is_some_and(|d| d.join("MERGE_HEAD").exists());
     let hash = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -284,28 +303,70 @@ fn deletable(t: &DiffTarget) -> bool {
     unversioned(t) || (changed(t) && t.status != 'D')
 }
 
+/// Why a write is off on a Remote. The writes there come in a later step;
+/// until then none runs, so none can land on this PC by mistake.
+const READ_ONLY: &str = "Read-only on a Remote for now: run git from a terminal there";
+
 /// The tree's context menu for the selected `files`. Every item is always
-/// listed; each is enabled only if it applies to something selected.
-fn menu(targets: &[DiffTarget], files: &[usize], busy: bool) -> Vec<MenuItem<Action>> {
+/// listed; each is enabled only if it applies to something selected. On a
+/// `remote` everything but Copy Path is off and says why.
+fn menu(
+    targets: &[DiffTarget],
+    files: &[usize],
+    busy: bool,
+    remote: bool,
+) -> Vec<MenuItem<Action>> {
     let any = |kind: fn(&DiffTarget) -> bool| files.iter().any(|&f| kind(&targets[f]));
-    let item = |action, label, enabled| MenuItem {
+    let item = |action, label, enabled, there: &'static str| MenuItem {
         action,
         label,
-        enabled,
+        enabled: enabled && !(remote && !there.is_empty()),
+        why: (remote && !there.is_empty()).then_some(there),
     };
     vec![
-        item(Action::ShowDiff, "Show Diff", files.len() == 1),
-        item(Action::Add, "Add to VCS", !busy && any(unversioned)),
-        item(Action::Resolve, "Mark Resolved", !busy && any(conflict)),
-        item(Action::Rollback, "Rollback…", !busy && any(changed)),
-        item(Action::Delete, "Delete…", !busy && any(deletable)),
+        item(
+            Action::ShowDiff,
+            "Show Diff",
+            files.len() == 1,
+            "The Diff window reads this PC only, for now",
+        ),
+        item(
+            Action::Add,
+            "Add to VCS",
+            !busy && any(unversioned),
+            READ_ONLY,
+        ),
+        item(
+            Action::Resolve,
+            "Mark Resolved",
+            !busy && any(conflict),
+            READ_ONLY,
+        ),
+        item(
+            Action::Rollback,
+            "Rollback…",
+            !busy && any(changed),
+            READ_ONLY,
+        ),
+        item(
+            Action::Delete,
+            "Delete…",
+            !busy && any(deletable),
+            "Delete moves files to this PC's Recycle Bin: not on a Remote",
+        ),
         item(
             Action::Ignore,
             "Add to .gitignore",
             !busy && any(unversioned),
+            "Edits .gitignore through this PC's files: not on a Remote",
         ),
-        item(Action::CopyPath, "Copy Path", !files.is_empty()),
-        item(Action::Reveal, "Show in Explorer", files.len() == 1),
+        item(Action::CopyPath, "Copy Path", !files.is_empty(), ""),
+        item(
+            Action::Reveal,
+            "Show in Explorer",
+            files.len() == 1,
+            "Explorer shows this PC's files: not on a Remote",
+        ),
     ]
 }
 
@@ -499,10 +560,31 @@ impl Drop for Request {
     }
 }
 
+/// A Site's own state while the window shows another: switching away and
+/// back loses no checks and no half-written message, and a write running
+/// there reports back there.
+struct Kept {
+    checked: HashSet<String>,
+    commit: CommitPanel,
+}
+
+const WINDOWS_REMOTE: &str = "Git windows do not work on a Windows Remote yet.";
+
 pub struct ChangesView {
     /// Recorded during `show`; the owning manager drains them after the draw.
     pub acts: Vec<HistoryAct>,
-    cwd: Option<PathBuf>,
+    /// The Project's directory on this PC: the Local Site.
+    home: Option<PathBuf>,
+    /// Where git runs; `None` is a Local Site with no directory.
+    site: Option<git::Site>,
+    /// Keeps `site` whatever terminal is focused.
+    pinned: bool,
+    /// The Sites this window showed before, by Site.
+    kept: HashMap<git::Site, Kept>,
+    /// An agent on this Remote went idle: read on the next show.
+    due: bool,
+    /// The Site is a Windows Remote: nothing is read and there is no Retry.
+    windows: bool,
     /// Found by the first read.
     git_dir: Option<PathBuf>,
     request: Option<Request>,
@@ -528,6 +610,10 @@ pub struct ChangesView {
     commit: CommitPanel,
     #[cfg(test)]
     tree_top: f32,
+    #[cfg(test)]
+    panel_top: f32,
+    #[cfg(test)]
+    strip_text: String,
 }
 impl Drop for ChangesView {
     fn drop(&mut self) {
@@ -542,7 +628,12 @@ impl ChangesView {
     pub fn new(cwd: Option<PathBuf>) -> Self {
         Self {
             acts: Vec::new(),
-            cwd,
+            site: cwd.clone().map(git::Site::Local),
+            home: cwd,
+            pinned: false,
+            kept: HashMap::new(),
+            due: false,
+            windows: false,
             git_dir: None,
             request: None,
             status: None,
@@ -559,6 +650,105 @@ impl ChangesView {
             commit: CommitPanel::new(),
             #[cfg(test)]
             tree_top: 0.0,
+            #[cfg(test)]
+            panel_top: 0.0,
+            #[cfg(test)]
+            strip_text: String::new(),
+        }
+    }
+    /// The Site shown; `None` for a Project with no directory.
+    pub(crate) fn site(&self) -> Option<&git::Site> {
+        self.site.as_ref()
+    }
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+    /// The Local Site, or `None` without a directory.
+    pub(crate) fn local(&self) -> Option<git::Site> {
+        self.home.clone().map(git::Site::Local)
+    }
+    /// A terminal's Site, taken unless pinned.
+    pub(crate) fn follow(&mut self, site: git::Site) {
+        if !self.pinned {
+            self.set_site(Some(site));
+        }
+    }
+    /// Follow again: the manager hands back the last focused terminal's
+    /// Site (`HistoryAct::FollowAgain`).
+    pub(crate) fn unpin(&mut self) {
+        if std::mem::take(&mut self.pinned) {
+            self.acts.push(HistoryAct::FollowAgain);
+        }
+    }
+    /// A saved pin: that Site, pinned, even when its Remote is gone (the
+    /// read then says so; it never falls back to Local).
+    pub(crate) fn restore_pin(&mut self, site: Option<git::Site>) {
+        self.set_site(site);
+        self.pinned = true;
+    }
+    /// An agent on Remote `name` went from working to idle: if that is the
+    /// Remote shown, read it again.
+    pub fn remote_settled(&mut self, name: &str) {
+        if let Some(git::Site::Remote { remote, .. }) = &self.site
+            && remote.eq_ignore_ascii_case(name)
+        {
+            self.due = true;
+        }
+    }
+    /// An idle agent asked for a read that has not started yet.
+    #[cfg(test)]
+    pub(crate) fn read_due(&self) -> bool {
+        self.due
+    }
+    /// Show `site` from now on. Like a directory change: the read in flight
+    /// is cancelled, the old file list goes, and a fresh read starts on the
+    /// next frame. The checks and commit panel of the Site left are kept.
+    fn set_site(&mut self, site: Option<git::Site>) {
+        if self.site == site {
+            return;
+        }
+        let left = Kept {
+            checked: std::mem::take(&mut self.checked),
+            commit: std::mem::replace(&mut self.commit, CommitPanel::new()),
+        };
+        if let Some(old) = self.site.take() {
+            self.kept.insert(old, left);
+        }
+        if let Some(back) = site.as_ref().and_then(|s| self.kept.remove(s)) {
+            self.checked = back.checked;
+            self.commit = back.commit;
+        }
+        self.site = site;
+        // Dropping the request cancels it.
+        self.request = None;
+        if let Some(old) = self.status.take() {
+            std::thread::spawn(move || drop(old));
+        }
+        self.started = None;
+        self.git_dir = None;
+        self.follow = watch::Follow::default();
+        self.seen = None;
+        self.again = false;
+        self.due = false;
+        self.windows = false;
+        self.scope = Scope::default();
+        // Both were about the Site left.
+        self.confirm = None;
+        self.push = None;
+    }
+    /// This PC's directory while the Site is Local: what the writes, the
+    /// push dialog and Explorer use. `None` on a Remote, so none of them
+    /// can run there against this PC.
+    fn cwd(&self) -> Option<&Path> {
+        match &self.site {
+            Some(git::Site::Local(dir)) => Some(dir),
+            _ => None,
+        }
+    }
+    fn remote(&self) -> Option<&str> {
+        match &self.site {
+            Some(git::Site::Remote { remote, .. }) => Some(remote),
+            _ => None,
         }
     }
     /// Start a fresh read, cancelling any in flight. The shown status stays
@@ -568,10 +758,24 @@ impl ChangesView {
     /// starve under steady churn.
     fn refresh(&mut self, ctx: &egui::Context, quiet: bool) {
         self.again = false;
-        let Some(cwd) = self.cwd.clone() else {
+        let Some(site) = self.site.clone() else {
             self.status = Some(Err("This project has no directory".into()));
             return;
         };
+        // Known here, so there is no ssh to start.
+        self.windows = match &site {
+            git::Site::Remote { remote, .. } => {
+                crate::remote::find(&crate::config::live(ctx).remotes, remote)
+                    .is_ok_and(|r| r.shell != crate::remote::RemoteShell::Posix)
+            }
+            git::Site::Local(_) => false,
+        };
+        if self.windows {
+            self.request = None;
+            self.status = Some(Err(WINDOWS_REMOTE.into()));
+            self.started = Some(Instant::now());
+            return;
+        }
         let (tx, receiver) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -582,7 +786,7 @@ impl ChangesView {
         };
         let (flat, mut git_dir) = (self.flat, self.git_dir.clone());
         std::thread::spawn(move || {
-            let result = load(&cwd, &stop, unchanged, flat, &mut git_dir);
+            let result = load(&site, &stop, unchanged, flat, &mut git_dir);
             if !stop.load(Ordering::Relaxed) {
                 let _ = tx.send((result, git_dir));
                 ctx.request_repaint();
@@ -631,7 +835,10 @@ impl ChangesView {
     }
     fn follow_up(&mut self, ctx: &egui::Context) {
         if self.again {
-            self.refresh(ctx, true);
+            // Quiet is for the watch's reads; a Remote has none, and its
+            // half second always shows.
+            let quiet = self.remote().is_none();
+            self.refresh(ctx, quiet);
         }
     }
     /// After a re-read or a change to `checked`: drop checks on paths no
@@ -660,7 +867,9 @@ impl ChangesView {
     /// Start `write`. Files it takes out of their section (Add to VCS, a
     /// rolled-back new file) come back unchecked, as in JetBrains.
     fn start(&mut self, ctx: &egui::Context, write: Write) {
-        let Some(cwd) = self.cwd.clone() else { return };
+        let Some(cwd) = self.cwd().map(Path::to_path_buf) else {
+            return;
+        };
         let moved = match &write {
             Write::Track(paths) => paths.clone(),
             Write::Rollback { untrack, .. } => untrack.clone(),
@@ -690,7 +899,7 @@ impl ChangesView {
                 ctx.copy_text(paths.join("\n"));
             }
             Action::Reveal => {
-                if let ([file], Some(cwd)) = (files, &self.cwd) {
+                if let ([file], Some(cwd)) = (files, self.cwd()) {
                     reveal(&cwd.join(&targets[*file].path));
                 }
             }
@@ -728,9 +937,18 @@ impl ChangesView {
         if self.started.is_none() {
             self.refresh(ui.ctx(), false);
         }
+        if std::mem::take(&mut self.due) {
+            if self.request.is_none() {
+                self.refresh(ui.ctx(), false);
+            } else {
+                self.again = true;
+            }
+        }
+        // A Remote gets no watch: that is the no-watch path, focus-driven.
+        let local = self.cwd().map(Path::to_path_buf);
         let generation = self
             .follow
-            .live(self.cwd.as_deref(), ui.ctx())
+            .live(local.as_deref(), ui.ctx())
             .map(|w| w.worktree_gen());
         match generation {
             Some(g) if self.seen != Some(g) => {
@@ -750,15 +968,26 @@ impl ChangesView {
         let zoom = crate::view_scale::ViewScale::from_ctx(ui.ctx());
         let scale = zoom.factor();
         ui.painter().rect_filled(rect, 0.0, th.bg);
-        let inner = rect.shrink(zoom.px(8.0));
+        let outer = rect.shrink(zoom.px(8.0));
+        self.strip(ui, outer, zoom);
+        // Fixed height whatever the Site, so nothing under it moves.
+        let inner = egui::Rect::from_min_max(
+            egui::pos2(
+                outer.left(),
+                (outer.top() + zoom.px(strip::STRIP_H)).min(outer.bottom()),
+            ),
+            outer.max,
+        );
+        let locked = self.remote().is_some().then_some(READ_ONLY);
         // The commit panel is pinned to the bottom; the tree takes the rest.
         let panel_used = {
             let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             panel.set_clip_rect(inner.intersect(ui.clip_rect()));
             zoom.apply(&mut panel);
+            let cwd = self.cwd().map(Path::to_path_buf);
             let (used, outcome) =
                 self.commit
-                    .show(&mut panel, inner, self.cwd.as_deref(), &self.scope, base);
+                    .show(&mut panel, inner, cwd.as_deref(), &self.scope, base, locked);
             // The watch sees the index change; without one, re-read now.
             if outcome.wrote && generation.is_none() {
                 if self.request.is_none() {
@@ -768,12 +997,16 @@ impl ChangesView {
                 }
             }
             if outcome.push
-                && let Some(cwd) = &self.cwd
+                && let Some(cwd) = &cwd
             {
                 self.push = Some(PushDialog::open(panel.ctx(), cwd));
             }
             used
         };
+        #[cfg(test)]
+        {
+            self.panel_top = inner.bottom() - panel_used;
+        }
         let tree_rect = egui::Rect::from_min_max(
             inner.min,
             egui::pos2(
@@ -791,15 +1024,37 @@ impl ChangesView {
         zoom.apply(&mut ui);
         self.toolbar(&mut ui, scale);
         let busy = self.commit.busy();
+        let remote = self.remote().map(str::to_owned);
         // A dialog owns Enter and Esc while it's up.
         let keys = active && self.confirm.is_none() && self.push.is_none();
         let mut event = None;
+        let mut retry = false;
         match &mut self.status {
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Reading working tree…");
+                    match &remote {
+                        Some(name) => ui.label(format!("Reading the working tree on {name}…")),
+                        None => ui.label("Reading working tree…"),
+                    }
                 });
+            }
+            // On a Remote: the text as ssh or git printed it, to copy, and
+            // Retry. Nothing of an earlier list stays under it.
+            Some(Err(error)) if remote.is_some() => {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(error.as_str()).color(th.text))
+                        .wrap()
+                        .selectable(true),
+                );
+                if !self.windows {
+                    ui.add_space(zoom.px(4.0));
+                    let reading = self.request.is_some();
+                    retry = ui
+                        .add_enabled(!reading, egui::Button::new("Retry"))
+                        .on_hover_text("Read the working tree on the Remote again")
+                        .clicked();
+                }
             }
             Some(Err(error)) => {
                 ui.colored_label(th.dim, error.as_str());
@@ -813,11 +1068,17 @@ impl ChangesView {
                     self.tree_top = ui.cursor().top();
                 }
                 let targets = &status.targets;
-                let menu = |files: &[usize]| menu(targets, files, busy);
+                let on_remote = remote.is_some();
+                let menu = |files: &[usize]| menu(targets, files, busy, on_remote);
                 event = file_tree::show(&mut ui, &mut status.tree, scale, keys, &menu);
             }
         }
+        if retry {
+            self.refresh(ui.ctx(), false);
+        }
         match event {
+            // The Diff window reads this PC only, for now.
+            Some(TreeEvent::Open(_)) if remote.is_some() => {}
             Some(TreeEvent::Open(file)) => self.act(ui.ctx(), Action::ShowDiff, &[file]),
             Some(TreeEvent::Act { action, files }) => self.act(ui.ctx(), action, &files),
             Some(TreeEvent::Check { files, on }) => {
@@ -857,10 +1118,68 @@ impl ChangesView {
             }
         }
     }
-    /// The header: an icon toolbar (Refresh when the watch can't, Add to VCS
-    /// for checked unversioned files, Push…, the eye with its view options,
-    /// Expand/Collapse All) that folds what doesn't fit behind a ">" menu,
-    /// then the branch and change count on one truncating line.
+    /// The Site strip: where git runs, the pin, and Refresh (a spinner while
+    /// a read the user waits on is in flight).
+    fn strip(&mut self, ui: &mut egui::Ui, rect: egui::Rect, zoom: crate::view_scale::ViewScale) {
+        let (name, dir) = match &self.site {
+            Some(git::Site::Local(dir)) => ("Local".to_owned(), dir.display().to_string()),
+            Some(git::Site::Remote { remote, dir }) => (remote.clone(), dir.clone()),
+            None => ("Local".to_owned(), "no directory".to_owned()),
+        };
+        let tip = match self.remote() {
+            Some(name) => format!("Git runs on {name} over ssh, in this directory there"),
+            None => "Git runs on this PC, in this directory".to_owned(),
+        };
+        let refresh_hint = match self.remote() {
+            Some(_) => {
+                "Read the working tree there again (one ssh connection). \
+                        Also re-reads when this window is focused and when an agent there goes idle."
+            }
+            None if self.follow.down() => super::refresh_hint(true),
+            None => "Read the working tree again. It also re-reads on every change.",
+        };
+        let reading = self.request.as_ref().is_some_and(|r| !r.quiet);
+        let pin_hint = if self.pinned {
+            "Pinned: stays on this Site whatever terminal is focused. Click to follow the focused terminal again."
+        } else {
+            "Follows the Site of the last focused terminal in this Project. Click to stay on this one."
+        };
+        let bar = Strip {
+            name: &name,
+            dir: &dir,
+            tip: &tip,
+            pin: Some(self.pinned),
+            pin_hint,
+            refresh: Some(if reading {
+                strip::Refresh::Reading
+            } else {
+                strip::Refresh::Ready(refresh_hint)
+            }),
+            note: None,
+        };
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        zoom.apply(&mut ui);
+        let (clicked, _shown) = strip::show(&mut ui, rect, &bar, zoom.factor());
+        #[cfg(test)]
+        {
+            self.strip_text = _shown;
+        }
+        if clicked.pin {
+            if self.pinned {
+                self.unpin();
+            } else {
+                self.pinned = true;
+            }
+        }
+        if clicked.refresh {
+            self.refresh(ui.ctx(), false);
+        }
+    }
+
+    /// The header: an icon toolbar (Add to VCS for checked unversioned
+    /// files, Push…, the eye with its view options, Expand/Collapse All)
+    /// that folds what doesn't fit behind a ">" menu, then the branch and
+    /// change count on one truncating line.
     fn toolbar(&mut self, ui: &mut egui::Ui, scale: f32) {
         let th = crate::theme::live(ui.ctx());
         let add = self.checked_unversioned();
@@ -878,33 +1197,37 @@ impl ChangesView {
                 choices,
             });
         };
-        // A live watch re-reads on every change; Refresh is only for when it
-        // can't.
-        if self.follow.down() || matches!(self.status, Some(Err(_))) {
-            let hint = super::refresh_hint(self.follow.down());
-            tool(
-                Bar::Refresh,
-                Glyph::Refresh,
-                "Refresh",
-                hint,
-                true,
-                false,
-                vec![],
-            );
-        }
+        let remote = self.remote().is_some();
         if let Some(Ok(status)) = &self.status {
             if !add.is_empty() {
                 let label = format!("Add to VCS ({})", add.len());
-                let hint = "Put the checked unversioned files under version control";
-                tool(Bar::Add, Glyph::Add, &label, hint, !busy, false, vec![]);
+                let hint = if remote {
+                    READ_ONLY
+                } else {
+                    "Put the checked unversioned files under version control"
+                };
+                tool(
+                    Bar::Add,
+                    Glyph::Add,
+                    &label,
+                    hint,
+                    !busy && !remote,
+                    false,
+                    vec![],
+                );
             }
             // One push at a time; and none while a commit is landing, since
             // the dialog would list the outgoing commits without it.
             let can_push = !busy
+                && !remote
                 && !self.commit.pushing()
                 && self.push.is_none()
                 && status.branch.as_deref().is_some_and(|b| b != "(detached)");
-            let hint = "Review the outgoing commits, then push";
+            let hint = if remote {
+                READ_ONLY
+            } else {
+                "Review the outgoing commits, then push"
+            };
             tool(
                 Bar::Push,
                 Glyph::Push,
@@ -947,9 +1270,6 @@ impl ChangesView {
         }
         let clicked = toolbar::show(ui, &tools, scale).map(|c| (cmds[c.tool], c.choice));
         ui.horizontal(|ui| {
-            if self.request.as_ref().is_some_and(|r| !r.quiet) {
-                ui.spinner();
-            }
             let font = egui::TextStyle::Body.resolve(ui.style());
             let part = |color| egui::TextFormat {
                 font_id: font.clone(),
@@ -986,12 +1306,11 @@ impl ChangesView {
                 );
             }
         });
-        let (mut refresh, mut add_now) = (false, false);
+        let mut add_now = false;
         match clicked {
-            Some((Bar::Refresh, _)) => refresh = true,
             Some((Bar::Add, _)) => add_now = true,
             Some((Bar::Push, _)) => {
-                if let Some(cwd) = &self.cwd {
+                if let Some(cwd) = self.cwd() {
                     self.push = Some(PushDialog::open(ui.ctx(), cwd));
                 }
             }
@@ -1014,9 +1333,6 @@ impl ChangesView {
         }
         if add_now {
             self.start(ui.ctx(), Write::Track(add));
-        }
-        if refresh {
-            self.refresh(ui.ctx(), false);
         }
     }
 }
@@ -1087,7 +1403,8 @@ mod tests {
         let repo = repo();
         let dir = repo.path();
         let mut git_dir = None;
-        let empty = load(dir, &flag(), None, false, &mut git_dir)
+        let site = git::Site::Local(dir.to_path_buf());
+        let empty = load(&site, &flag(), None, false, &mut git_dir)
             .unwrap()
             .unwrap();
         assert!(empty.tree.files.is_empty());
@@ -1105,13 +1422,13 @@ mod tests {
         git(dir, &["mv", "old.rs", "new.rs"]);
         std::fs::write(dir.join("notes.txt"), "untracked\n").unwrap();
         let before = git(dir, &["status", "--porcelain=v1"]);
-        let status = load(dir, &flag(), None, false, &mut git_dir)
+        let status = load(&site, &flag(), None, false, &mut git_dir)
             .unwrap()
             .unwrap();
         assert_eq!(git(dir, &["status", "--porcelain=v1"]), before);
         assert!(!status.unborn);
         // An identical re-read keeps the shown tree.
-        let again = load(dir, &flag(), Some(status.hash), false, &mut git_dir);
+        let again = load(&site, &flag(), Some(status.hash), false, &mut git_dir);
         assert!(again.unwrap().is_none());
         let sections: Vec<_> = status
             .tree
@@ -1148,9 +1465,10 @@ mod tests {
         assert_eq!(some.paths, ["src/a.rs"]);
         assert_eq!((some.files, some.checked), (1, true));
         let not_repo = tempfile::tempdir().unwrap();
-        assert!(load(not_repo.path(), &flag(), None, false, &mut None).is_err());
+        let not_repo = git::Site::Local(not_repo.path().to_path_buf());
+        assert!(load(&not_repo, &flag(), None, false, &mut None).is_err());
         let cancelled = Arc::new(AtomicBool::new(true));
-        assert!(load(dir, &cancelled, None, false, &mut git_dir).is_err());
+        assert!(load(&site, &cancelled, None, false, &mut git_dir).is_err());
     }
 
     #[test]
@@ -1173,7 +1491,7 @@ mod tests {
             target(Stage::Local, 'A', "fresh.rs", None),
         ];
         let enabled = |files: &[usize], busy| -> Vec<bool> {
-            menu(&targets, files, busy)
+            menu(&targets, files, busy, false)
                 .iter()
                 .map(|m| m.enabled)
                 .collect()
@@ -1191,6 +1509,20 @@ mod tests {
         );
         assert_eq!(enabled(&[0, 2, 3], true), [f, f, f, f, f, f, true, f]);
         assert_eq!(enabled(&[], f), [f; 8]);
+        // On a Remote only Copy Path works; every other item says why.
+        for files in [&[2][..], &[3], &[0, 2, 3]] {
+            let items = menu(&targets, files, false, true);
+            let on: Vec<bool> = items.iter().map(|m| m.enabled).collect();
+            assert_eq!(on, [f, f, f, f, f, f, true, f], "{files:?}");
+            for m in &items {
+                assert_eq!(m.why.is_none(), m.action == Action::CopyPath, "{}", m.label);
+            }
+        }
+        assert!(
+            menu(&targets, &[2], false, false)
+                .iter()
+                .all(|m| m.why.is_none())
+        );
         // A mixed selection: each write takes just the files it applies to.
         let all: Vec<usize> = (0..targets.len()).collect();
         let strings = |p: &[&str]| p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
@@ -1539,5 +1871,219 @@ mod tests {
             .position(|&i| status.tree.rows[i].label == label)
             .unwrap();
         view.tree_top + 20.0 * visible as f32 + 10.0
+    }
+
+    fn on_box(dir: &str) -> git::Site {
+        git::Site::Remote {
+            remote: "box".into(),
+            dir: dir.into(),
+        }
+    }
+
+    /// A read in flight, as `refresh` leaves one; returns its cancel flag.
+    fn in_flight(view: &mut ChangesView) -> Arc<AtomicBool> {
+        let cancel = flag();
+        let (_tx, receiver) = mpsc::sync_channel(1);
+        view.request = Some(Request {
+            cancel: cancel.clone(),
+            receiver,
+            quiet: false,
+        });
+        view.started = Some(Instant::now());
+        cancel
+    }
+
+    /// Follow and pin as pure state: a new Site cancels the read and drops
+    /// the old list; each Site keeps its own checks and message; a pin
+    /// holds the Site; the same Site again changes nothing.
+    #[test]
+    fn follow_moves_an_unpinned_site_and_a_pin_holds_it() {
+        let home = PathBuf::from(r"H:\src\app");
+        let local = git::Site::Local(home.clone());
+        let mut view = ChangesView::new(Some(home.clone()));
+        assert_eq!(view.site(), Some(&local));
+        assert!(!view.pinned());
+        let read = in_flight(&mut view);
+        view.checked.insert("a.txt".into());
+        view.commit.message = "half a message".into();
+        // The same Site: the read runs on.
+        view.follow(local.clone());
+        assert!(!read.load(Ordering::Relaxed) && view.request.is_some());
+        view.follow(on_box("~/app"));
+        assert_eq!(view.site(), Some(&on_box("~/app")));
+        assert!(read.load(Ordering::Relaxed), "the Local read is cancelled");
+        assert!(view.request.is_none() && view.status.is_none() && view.started.is_none());
+        assert!(view.checked.is_empty() && view.commit.message.is_empty());
+        view.commit.message = "box's own".into();
+        // Back on Local: its checks and message are as they were.
+        view.follow(local.clone());
+        assert_eq!(view.checked, HashSet::from(["a.txt".to_owned()]));
+        assert_eq!(view.commit.message, "half a message");
+        view.follow(on_box("~/app"));
+        assert_eq!(view.commit.message, "box's own");
+        // Another directory on the same Remote is another Site.
+        view.follow(on_box("/srv/app"));
+        assert!(view.commit.message.is_empty());
+        // Pinned, focus moves nothing; unpinned, the manager is asked for
+        // the last terminal's Site.
+        view.restore_pin(Some(on_box("/srv/app")));
+        view.follow(local.clone());
+        assert_eq!(view.site(), Some(&on_box("/srv/app")));
+        assert!(view.acts.is_empty());
+        view.unpin();
+        assert!(!view.pinned());
+        assert!(matches!(view.acts.as_slice(), [HistoryAct::FollowAgain]));
+        view.follow(local.clone());
+        assert_eq!(view.site(), Some(&local));
+        // A pin on a Remote that is gone stays pinned there.
+        let mut restored = ChangesView::new(Some(home));
+        let gone = git::Site::Remote {
+            remote: "gone".into(),
+            dir: "~/app".into(),
+        };
+        restored.restore_pin(Some(gone.clone()));
+        assert_eq!((restored.site(), restored.pinned()), (Some(&gone), true));
+    }
+
+    fn seed_remotes(ctx: &egui::Context) {
+        let remote = |name: &str, shell| crate::remote::Remote {
+            name: name.into(),
+            target: format!("me@{name}"),
+            shell,
+            base: String::new(),
+            dirs: Default::default(),
+        };
+        let settings = crate::config::Settings {
+            remotes: vec![
+                remote("box", crate::remote::RemoteShell::Posix),
+                remote("winbox", crate::remote::RemoteShell::Pwsh),
+            ],
+            ..Default::default()
+        };
+        crate::config::seed_live(ctx, &settings);
+    }
+
+    /// On a Remote: one read per trigger (becoming active, an agent there
+    /// going idle), nothing per frame; a failure replaces the list; a
+    /// Windows Remote starts nothing. Under test the seam refuses the
+    /// network, so every read there fails as an unreachable Remote would.
+    #[test]
+    fn a_remote_reads_only_on_its_triggers_and_shows_failures_alone() {
+        let repo = repo();
+        std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let mut view = ChangesView::new(Some(repo.path().to_path_buf()));
+        view.follow = watch::Follow::off();
+        frame(&ctx, &mut view, true, vec![]);
+        settle(&ctx, &mut view, true);
+        assert_eq!(files(&view), ["a.txt"]);
+        view.follow(on_box("~/app"));
+        frame(&ctx, &mut view, true, vec![]);
+        assert!(
+            view.request.as_ref().is_some_and(|r| !r.quiet),
+            "shown as reading"
+        );
+        settle(&ctx, &mut view, true);
+        let failed = |view: &ChangesView| match &view.status {
+            Some(Err(text)) => text.clone(),
+            _ => panic!("the old list is still up"),
+        };
+        assert_eq!(failed(&view), crate::remote_probe::UNDER_TEST);
+        // Staying active, and frames, start nothing.
+        for _ in 0..5 {
+            frame(&ctx, &mut view, true, vec![]);
+        }
+        assert!(view.request.is_none() && view.seen.is_none());
+        // Becoming active again reads (past the debounce).
+        frame(&ctx, &mut view, false, vec![]);
+        view.started = Some(Instant::now() - REFOCUS_DEBOUNCE);
+        frame(&ctx, &mut view, true, vec![]);
+        assert!(view.request.is_some(), "refocus reads the Remote");
+        settle(&ctx, &mut view, true);
+        // Another Remote's agent going idle reads nothing; this one's does.
+        view.remote_settled("winbox");
+        frame(&ctx, &mut view, true, vec![]);
+        assert!(view.request.is_none());
+        view.remote_settled("BOX");
+        frame(&ctx, &mut view, true, vec![]);
+        assert!(view.request.is_some(), "an idle agent there reads it");
+        settle(&ctx, &mut view, true);
+        // A Windows Remote: no read, one line, no Retry.
+        view.follow(git::Site::Remote {
+            remote: "winbox".into(),
+            dir: "~/app".into(),
+        });
+        frame(&ctx, &mut view, true, vec![]);
+        assert!(view.request.is_none() && view.windows);
+        assert_eq!(failed(&view), WINDOWS_REMOTE);
+        // Back to Local reads its list again, watch and all.
+        view.follow(git::Site::Local(repo.path().to_path_buf()));
+        frame(&ctx, &mut view, true, vec![]);
+        settle(&ctx, &mut view, true);
+        assert_eq!(files(&view), ["a.txt"]);
+    }
+
+    /// On a Remote nothing writes: `start` refuses whatever reaches it, and
+    /// the commit panel is locked with the reason.
+    #[test]
+    fn a_remote_site_starts_no_write() {
+        let ctx = egui::Context::default();
+        let mut view = ChangesView::new(Some(PathBuf::from(r"H:\src\app")));
+        view.follow(on_box("~/app"));
+        view.start(&ctx, Write::Track(vec!["a.txt".into()]));
+        assert!(!view.commit.busy());
+        assert!(view.cwd().is_none());
+    }
+
+    /// The strip at the window's smallest width, on both Sites: the tree and
+    /// the commit panel sit where they did, and the directory is cut from
+    /// the left so its end stays.
+    #[test]
+    fn the_strip_keeps_the_tree_and_panel_in_place_between_sites() {
+        // `wm::MIN_W`, the narrowest a window may be dragged to.
+        const MIN_W: f32 = 240.0;
+        let repo = repo();
+        std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let mut view = ChangesView::new(Some(repo.path().to_path_buf()));
+        view.follow = watch::Follow::off();
+        frame(&ctx, &mut view, true, vec![]);
+        settle(&ctx, &mut view, true);
+        frame_wide(&ctx, &mut view, true, vec![], MIN_W);
+        let local = (view.tree_top, view.panel_top);
+        let leaf = repo
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            view.strip_text.starts_with("Local · …"),
+            "{}",
+            view.strip_text
+        );
+        assert!(view.strip_text.ends_with(&leaf), "{}", view.strip_text);
+        // The same list, as a read on the Remote would bring it.
+        let status = view.status.take();
+        let dir = "~/projects/a rather long directory name/app";
+        view.follow(on_box(dir));
+        view.status = status;
+        view.started = Some(Instant::now());
+        frame_wide(&ctx, &mut view, true, vec![], MIN_W);
+        frame_wide(&ctx, &mut view, true, vec![], MIN_W);
+        assert!(view.request.is_none());
+        assert_eq!((view.tree_top, view.panel_top), local);
+        assert!(
+            view.strip_text.starts_with("box · …"),
+            "{}",
+            view.strip_text
+        );
+        assert!(view.strip_text.ends_with("/app"), "{}", view.strip_text);
+        // Wide enough, nothing is cut.
+        frame_wide(&ctx, &mut view, true, vec![], 900.0);
+        assert_eq!(view.strip_text, format!("box · {dir}"));
+        assert_eq!(view.tree_top, local.0);
     }
 }

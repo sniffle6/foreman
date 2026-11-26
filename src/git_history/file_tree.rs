@@ -465,6 +465,8 @@ pub(super) struct MenuItem<A> {
     pub(super) action: A,
     pub(super) label: &'static str,
     pub(super) enabled: bool,
+    /// Shown on hover while disabled: why it is off here.
+    pub(super) why: Option<&'static str>,
 }
 
 /// What the tree asks its owner to do this frame.
@@ -786,10 +788,11 @@ pub(super) fn show<A: Copy>(
         .open_memory(None)
         .show(|ui| {
             for m in &items {
-                if ui
-                    .add_enabled(m.enabled, egui::Button::new(m.label))
-                    .clicked()
-                {
+                let mut button = ui.add_enabled(m.enabled, egui::Button::new(m.label));
+                if let Some(why) = m.why {
+                    button = button.on_disabled_hover_text(why);
+                }
+                if button.clicked() {
                     event = Some(TreeEvent::Act {
                         action: m.action,
                         files: files.clone(),
@@ -983,11 +986,13 @@ mod tests {
                         action: "first",
                         label: "First",
                         enabled: true,
+                        why: None,
                     },
                     MenuItem {
                         action: "second",
                         label: "Second",
                         enabled: files.len() > 1,
+                        why: None,
                     },
                 ]
             };

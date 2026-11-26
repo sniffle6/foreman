@@ -164,11 +164,13 @@ fn menu(files: &[usize]) -> Vec<MenuItem<Action>> {
             action: Action::OpenDiff,
             label: "Open Diff",
             enabled: files.len() == 1,
+            why: None,
         },
         MenuItem {
             action: Action::CopyPath,
             label: "Copy Path",
             enabled: !files.is_empty(),
+            why: None,
         },
     ]
 }

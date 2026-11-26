@@ -29,6 +29,9 @@ pub(super) enum GitError {
     /// The Site cannot run git: its Remote is gone or not Posix, or the
     /// command cannot be sent there. Nothing was started.
     Site(String),
+    /// `ssh` itself failed (exit 255: unreachable, host key, sign-in);
+    /// carries its stderr as it printed it.
+    Ssh(String),
     Io(String),
 }
 impl std::fmt::Display for GitError {
@@ -38,7 +41,8 @@ impl std::fmt::Display for GitError {
             Self::Cancelled => f.write_str("Git cancelled"),
             Self::TimedOut => f.write_str("Git timed out"),
             Self::TooLarge => f.write_str("Git output is too large to display"),
-            Self::Failed(e) | Self::Io(e) | Self::Site(e) => f.write_str(e),
+            Self::Ssh(e) if e.is_empty() => f.write_str("ssh failed and printed nothing"),
+            Self::Failed(e) | Self::Io(e) | Self::Site(e) | Self::Ssh(e) => f.write_str(e),
         }
     }
 }
@@ -46,6 +50,8 @@ impl std::fmt::Display for GitError {
 pub(super) struct Exit {
     stderr: JoinHandle<Vec<u8>>,
     status: mpsc::Receiver<Result<ExitStatus, GitError>>,
+    /// Run through `ssh`, whose own failures exit 255.
+    ssh: bool,
 }
 impl Exit {
     /// Wait for the watchdog's verdict. Callers must have drained or dropped
@@ -56,13 +62,18 @@ impl Exit {
             .recv()
             .map_err(|_| GitError::Io("Git watchdog stopped".into()))??;
         let stderr = self.stderr.join().unwrap_or_default();
-        if status.success() {
-            Ok(())
-        } else {
-            Err(GitError::Failed(
-                String::from_utf8_lossy(&stderr).trim().to_owned(),
-            ))
-        }
+        verdict(status.code(), status.success(), self.ssh, &stderr)
+    }
+}
+
+/// A finished read's exit as an error, if it is one. Over ssh, 255 is ssh's
+/// own failure; git exits 128 or 1 and never 255 for the reads made here.
+fn verdict(code: Option<i32>, success: bool, ssh: bool, stderr: &[u8]) -> Result<(), GitError> {
+    let text = || String::from_utf8_lossy(stderr).trim().to_owned();
+    match (success, ssh && code == Some(255)) {
+        (true, _) => Ok(()),
+        (false, true) => Err(GitError::Ssh(text())),
+        (false, false) => Err(GitError::Failed(text())),
     }
 }
 
@@ -83,17 +94,13 @@ fn drain(mut pipe: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> 
 }
 
 /// Where a Git window runs git (`CONTEXT.md`: Site).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Site {
     Local(PathBuf),
     /// `remote` is a Remote's name, looked up in Settings each time a
     /// command runs, so an edited target applies and a deleted Remote is an
     /// error. `dir` is in the Remote's own path form (`~/app`, `/srv/app`)
     /// and never goes near this PC's path rules.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller passes a Remote Site yet")
-    )]
     Remote {
         remote: String,
         dir: String,
@@ -139,7 +146,7 @@ fn local_line_len(args: &[String]) -> usize {
 /// terminal. A Remote is resolved against Settings here, after the
 /// test-time network refusal, so no test reads the real settings file.
 fn command(site: &Site, args: &[&str], access: Access) -> Result<Command, GitError> {
-    let mut cmd = match site {
+    let cmd = match site {
         Site::Local(cwd) => {
             let mut cmd = Command::new("git");
             cmd.current_dir(cwd)
@@ -154,22 +161,34 @@ fn command(site: &Site, args: &[&str], access: Access) -> Result<Command, GitErr
             cmd
         }
         Site::Remote { remote, dir } => {
-            if !crate::remote_probe::network_allowed() {
-                return Err(GitError::Site(crate::remote_probe::UNDER_TEST.into()));
-            }
-            let remotes = crate::config::Settings::load().remotes;
-            let mut cmd = Command::new("ssh");
-            cmd.args(ssh_argv(&remotes, remote, dir, args, access)?);
-            cmd
+            return remote_command(|remotes| ssh_argv(remotes, remote, dir, args, access));
         }
     };
+    Ok(piped(cmd))
+}
+
+/// `ssh` with the argv `build` makes from the Remotes in Settings, refused
+/// under test before the settings file is read.
+fn remote_command(
+    build: impl FnOnce(&[crate::remote::Remote]) -> Result<Vec<String>, GitError>,
+) -> Result<Command, GitError> {
+    if !crate::remote_probe::network_allowed() {
+        return Err(GitError::Site(crate::remote_probe::UNDER_TEST.into()));
+    }
+    let remotes = crate::config::Settings::load().remotes;
+    let mut cmd = Command::new("ssh");
+    cmd.args(build(&remotes)?);
+    Ok(piped(cmd))
+}
+
+fn piped(mut cmd: Command) -> Command {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    Ok(cmd)
+    cmd
 }
 
 /// Pure: the `ssh` argv (after `ssh`) that runs `git --no-pager <args>` in
@@ -181,6 +200,20 @@ fn ssh_argv(
     args: &[&str],
     access: Access,
 ) -> Result<Vec<String>, GitError> {
+    ssh_wrap(remotes, remote, dir, args, || {
+        remote_script(dir, args, access)
+    })
+}
+
+/// Pure: the `ssh` argv for `script` (which runs in `dir` and passes on
+/// `args`), after the checks every Remote command gets.
+fn ssh_wrap<'a>(
+    remotes: &[crate::remote::Remote],
+    remote: &str,
+    dir: &str,
+    args: impl IntoIterator<Item = &'a &'a str>,
+    script: impl FnOnce() -> String,
+) -> Result<Vec<String>, GitError> {
     let r = crate::remote::find(remotes, remote).map_err(GitError::Site)?;
     if r.shell != crate::remote::RemoteShell::Posix {
         return Err(GitError::Site(format!(
@@ -188,10 +221,10 @@ fn ssh_argv(
             r.name
         )));
     }
-    if dir.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+    if dir.contains('\0') || args.into_iter().any(|a| a.contains('\0')) {
         return Err(GitError::Site("a Git argument holds a NUL byte".into()));
     }
-    let line = crate::remote::posix_line(&remote_script(dir, args, access));
+    let line = crate::remote::posix_line(&script());
     let argv = crate::remote_browse::ssh_args(&r.target, line);
     if local_line_len(&argv) > LOCAL_LINE_CAP {
         return Err(GitError::Site(
@@ -206,6 +239,15 @@ fn ssh_argv(
 /// land in git's NUL-separated output. `exec`, so a killed `ssh` leaves no
 /// shell waiting on git.
 fn remote_script(dir: &str, args: &[&str], access: Access) -> String {
+    let mut s = script_head(dir, access);
+    s.push_str("exec ");
+    s.push_str(&git_line(args));
+    s.push('\n');
+    s
+}
+
+/// Into `dir` and the environment.
+fn script_head(dir: &str, access: Access) -> String {
     let mut s = format!(
         "cd -- {} || exit 1\nexport GIT_TERMINAL_PROMPT=0\n",
         crate::remote_browse::posix_target(dir)
@@ -213,13 +255,65 @@ fn remote_script(dir: &str, args: &[&str], access: Access) -> String {
     if access == Access::Read {
         s.push_str("export GIT_OPTIONAL_LOCKS=0\n");
     }
-    s.push_str("exec git --no-pager");
+    s
+}
+
+/// `git --no-pager` and each argument quoted once.
+fn git_line(args: &[&str]) -> String {
+    let mut s = "git --no-pager".to_owned();
     for a in args {
         s.push(' ');
         s.push_str(&crate::remote::sh_quote(a));
     }
+    s
+}
+
+/// The Remote script for [`output_probed`]: each probe's exit and stdout as
+/// one NUL-ended frame (`0<stdout>` on success, `1` otherwise), its stderr
+/// dropped, then `last` as `remote_script` runs it. `$(…)` drops trailing
+/// newlines, which every probe's caller trims anyway.
+fn probed_script(dir: &str, probes: &[&[&str]], last: &[&str]) -> String {
+    let mut s = script_head(dir, Access::Read);
+    for probe in probes {
+        s.push_str(&format!(
+            "if o=$({} 2>/dev/null); then printf '0%s\\0' \"$o\"; else printf '1\\0'; fi\n",
+            git_line(probe)
+        ));
+    }
+    s.push_str("exec ");
+    s.push_str(&git_line(last));
     s.push('\n');
     s
+}
+
+/// Split [`probed_script`]'s output into the probes' answers and `last`'s
+/// bytes. Anything else in front of them (a shell startup file that prints)
+/// is an error, never filtered.
+fn split_probes(mut bytes: Vec<u8>, n: usize) -> Result<(Vec<Option<String>>, Vec<u8>), GitError> {
+    let garbled = || {
+        GitError::Io(
+            "The Remote's reply did not parse. A shell startup file there that prints \
+             (even for a non-interactive shell) would do this."
+                .into(),
+        )
+    };
+    let mut answers = Vec::with_capacity(n);
+    let mut at = 0;
+    for _ in 0..n {
+        let end = at
+            + bytes[at..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(garbled)?;
+        answers.push(match bytes[at..end].split_first() {
+            Some((b'0', out)) => Some(String::from_utf8_lossy(out).trim().to_owned()),
+            Some((b'1', [])) => None,
+            _ => return Err(garbled()),
+        });
+        at = end + 1;
+    }
+    bytes.drain(..at);
+    Ok((answers, bytes))
 }
 
 /// Start `git --no-pager <args>` at `site`. A watchdog thread owns the child:
@@ -234,7 +328,16 @@ pub(super) fn spawn(
     if cancel.load(Ordering::Relaxed) {
         return Err(GitError::Cancelled);
     }
-    let mut cmd = command(site, args, Access::Read)?;
+    let cmd = command(site, args, Access::Read)?;
+    start(cmd, matches!(site, Site::Remote { .. }), cancel, timeout)
+}
+
+fn start(
+    mut cmd: Command,
+    ssh: bool,
+    cancel: &Arc<AtomicBool>,
+    timeout: Option<Duration>,
+) -> Result<(ChildStdout, Exit), GitError> {
     cmd.stdin(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| GitError::Spawn(e.to_string()))?;
     let stdout = child.stdout.take().unwrap();
@@ -264,7 +367,14 @@ pub(super) fn spawn(
         }
         let _ = tx.send(outcome);
     });
-    Ok((stdout, Exit { stderr, status }))
+    Ok((
+        stdout,
+        Exit {
+            stderr,
+            status,
+            ssh,
+        },
+    ))
 }
 
 /// One-shot read: all of stdout (at most `cap` bytes kept), then the exit verdict.
@@ -275,7 +385,10 @@ pub(super) fn output(
     cap: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, GitError> {
-    let (stdout, exit) = spawn(site, args, cancel, Some(timeout))?;
+    collect(spawn(site, args, cancel, Some(timeout))?, cap)
+}
+
+fn collect((stdout, exit): (ChildStdout, Exit), cap: usize) -> Result<Vec<u8>, GitError> {
     let drained = drain(stdout, cap);
     exit.finish()?;
     let (bytes, overflow) = drained.map_err(|e| GitError::Io(e.to_string()))?;
@@ -283,6 +396,49 @@ pub(super) fn output(
         return Err(GitError::TooLarge);
     }
     Ok(bytes)
+}
+
+/// One read that takes several git commands, so a Remote pays one connect
+/// for all of them (`ssh` costs about 0.3 s, nearly all of it the connect).
+/// Each of `probes` answers with its trimmed stdout, or `None` if it exited
+/// non-zero (its stderr is dropped: a probe is a question such as
+/// `rev-parse --verify`, and its stdout must be text). Then `last` reads as
+/// [`output`] would, failing with its own stderr. Locally each is its own
+/// process, as before. `cap` covers everything.
+pub(super) fn output_probed(
+    site: &Site,
+    probes: &[&[&str]],
+    last: &[&str],
+    cancel: &Arc<AtomicBool>,
+    cap: usize,
+    timeout: Duration,
+) -> Result<(Vec<Option<String>>, Vec<u8>), GitError> {
+    match site {
+        Site::Local(_) => {
+            let mut answers = Vec::with_capacity(probes.len());
+            for probe in probes {
+                answers.push(match output(site, probe, cancel, cap, timeout) {
+                    Ok(out) => Some(String::from_utf8_lossy(&out).trim().to_owned()),
+                    Err(GitError::Failed(_)) => None,
+                    Err(e) => return Err(e),
+                });
+            }
+            Ok((answers, output(site, last, cancel, cap, timeout)?))
+        }
+        Site::Remote { remote, dir } => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(GitError::Cancelled);
+            }
+            let every = probes.iter().flat_map(|p| p.iter()).chain(last);
+            let cmd = remote_command(|remotes| {
+                ssh_wrap(remotes, remote, dir, every, || {
+                    probed_script(dir, probes, last)
+                })
+            })?;
+            let bytes = collect(start(cmd, true, cancel, Some(timeout))?, cap)?;
+            split_probes(bytes, probes.len())
+        }
+    }
 }
 
 /// Worker-only write: run `git <args>`, feeding `stdin` if any. Returns
@@ -705,7 +861,19 @@ mod tests {
             write(&site, &["commit"], Some("x"), None, None).map(|_| ()),
             under_test
         );
-        assert_eq!(crate::remote_probe::refused(), before + 3);
+        assert_eq!(
+            output_probed(
+                &site,
+                &[&["rev-parse"]],
+                &["status"],
+                &flag(false),
+                1024,
+                Duration::from_secs(1)
+            )
+            .map(|_| ()),
+            under_test
+        );
+        assert_eq!(crate::remote_probe::refused(), before + 4);
     }
 
     /// The wrapped script run by a real `sh`, with `git` swapped for a
@@ -752,5 +920,158 @@ mod tests {
             assert_eq!(got[3], "--no-pager");
             assert_eq!(got[4..], args);
         }
+    }
+
+    /// Over ssh, exit 255 is ssh's own failure and keeps its text as is;
+    /// any other failure, and every local one, is git's.
+    #[test]
+    fn exit_255_over_ssh_is_ssh_failing() {
+        let refused = b"ssh: connect to host box port 22: Connection refused\r\n";
+        assert_eq!(
+            verdict(Some(255), false, true, refused),
+            Err(GitError::Ssh(
+                "ssh: connect to host box port 22: Connection refused".into()
+            ))
+        );
+        let not_repo = b"fatal: not a git repository\n";
+        assert_eq!(
+            verdict(Some(128), false, true, not_repo),
+            Err(GitError::Failed("fatal: not a git repository".into()))
+        );
+        assert_eq!(
+            verdict(Some(255), false, false, b"x"),
+            Err(GitError::Failed("x".into()))
+        );
+        assert_eq!(verdict(Some(0), true, true, b"warning"), Ok(()));
+        assert_eq!(
+            GitError::Ssh(String::new()).to_string(),
+            "ssh failed and printed nothing"
+        );
+    }
+
+    /// The probed script as exact text: one frame per probe, stderr dropped,
+    /// then `last` exec'd as a plain read.
+    #[test]
+    fn the_probed_script_frames_each_probe_then_execs_the_read() {
+        assert_eq!(
+            probed_script(
+                "~/app",
+                &[&["rev-parse", "-q", "--verify", "MERGE_HEAD"]],
+                &["status", "-z"]
+            ),
+            "cd -- \"$HOME\"/'app' || exit 1\n\
+             export GIT_TERMINAL_PROMPT=0\n\
+             export GIT_OPTIONAL_LOCKS=0\n\
+             if o=$(git --no-pager 'rev-parse' '-q' '--verify' 'MERGE_HEAD' 2>/dev/null); \
+             then printf '0%s\\0' \"$o\"; else printf '1\\0'; fi\n\
+             exec git --no-pager 'status' '-z'\n"
+        );
+        // Every argument of every probe gets the NUL check.
+        let posix = remotes(RemoteShell::Posix);
+        let every = [&["rev-parse", "a\0b"][..], &["status"]];
+        let refused = ssh_wrap(
+            &posix,
+            "box",
+            "~/app",
+            every.iter().flat_map(|p| p.iter()),
+            || String::new(),
+        );
+        assert!(matches!(refused, Err(GitError::Site(why)) if why.contains("NUL")));
+    }
+
+    /// The probed script run by a real `sh` with `git` as a shell function:
+    /// a probe's stdout comes back trimmed and its stderr is gone, a
+    /// failing probe is `None`, and the last read's bytes (NULs and all)
+    /// follow untouched. Skips when `sh` is not on PATH.
+    #[test]
+    fn a_real_sh_frames_the_probes() {
+        let have_sh = Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !have_sh {
+            eprintln!("skipped: no sh");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let fake = "git() { shift; case \"$1\" in \
+            yes) printf 'out put\\n\\n'; echo noise >&2 ;; \
+            no) echo nope >&2; return 1 ;; \
+            last) printf 'x\\0y z\\0' ;; esac; }\n";
+        let script = probed_script("~", &[&["yes"], &["no"], &["yes"]], &["last"]);
+        let script = format!("{fake}{}", script.replace("exec git", "git"));
+        let out = Command::new("sh")
+            .args(["-c", &crate::remote::posix_line(&script)])
+            .env("HOME", home.path().to_string_lossy().replace('\\', "/"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (answers, rest) = split_probes(out.stdout, 3).unwrap();
+        assert_eq!(
+            answers,
+            [Some("out put".to_owned()), None, Some("out put".to_owned())]
+        );
+        assert_eq!(rest, b"x\0y z\0");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "");
+    }
+
+    /// Anything in front of the frames, such as an rc file's greeting, is
+    /// an error that says so; it is never skipped over.
+    #[test]
+    fn a_reply_with_noise_in_front_is_refused() {
+        let garbled = |bytes: &[u8], n| match split_probes(bytes.to_vec(), n) {
+            Err(GitError::Io(why)) => assert!(why.contains("startup file"), "{why}"),
+            other => panic!("{other:?}"),
+        };
+        garbled(b"Welcome to box!\n0main\0status", 1);
+        garbled(b"0main", 1);
+        garbled(b"1x\0", 1);
+        garbled(b"", 1);
+        assert_eq!(
+            split_probes(b"0main\x001\0# branch\0".to_vec(), 2).unwrap(),
+            (vec![Some("main".to_owned()), None], b"# branch\0".to_vec())
+        );
+        assert_eq!(
+            split_probes(b"raw".to_vec(), 0).unwrap(),
+            (vec![], b"raw".to_vec())
+        );
+    }
+
+    /// Locally each probe is its own git, with the same answers a Remote
+    /// gives: trimmed stdout, or `None` for a non-zero exit.
+    #[test]
+    fn local_probes_answer_like_remote_ones() {
+        let (repo, _) = big_blob();
+        let dir = repo.path();
+        git(dir, &["config", "user.name", "T"]);
+        git(dir, &["config", "user.email", "t@example.test"]);
+        git(
+            dir,
+            &["commit", "--allow-empty", "-m", "c", "--no-gpg-sign"],
+        );
+        let (answers, last) = output_probed(
+            &local(&repo),
+            &[
+                &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                &["rev-parse", "--abbrev-ref", "HEAD"],
+            ],
+            &["status", "--porcelain=v2", "-z", "--branch"],
+            &flag(false),
+            1 << 20,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(answers, [None, Some("main".to_owned())]);
+        assert!(String::from_utf8_lossy(&last).contains("# branch.head main"));
+        let not_repo = tempfile::tempdir().unwrap();
+        let read = output_probed(
+            &Site::Local(not_repo.path().into()),
+            &[&["rev-parse", "HEAD"]],
+            &["status"],
+            &flag(false),
+            1024,
+            Duration::from_secs(30),
+        );
+        assert!(matches!(read, Err(GitError::Failed(_))), "{read:?}");
     }
 }

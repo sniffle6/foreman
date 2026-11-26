@@ -643,7 +643,9 @@ impl CommitPanel {
     }
 
     /// Paint the panel bottom-up inside `rect`; returns the height it used
-    /// (the tree takes the rest) and what happened.
+    /// (the tree takes the rest) and what happened. `locked`: why nothing
+    /// may be committed or drafted here (a Remote, for now); the message
+    /// box stays editable.
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -651,6 +653,7 @@ impl CommitPanel {
         cwd: Option<&Path>,
         scope: &Scope,
         base: egui::Id,
+        locked: Option<&str>,
     ) -> (f32, Outcome) {
         let mut outcome = self.poll();
         let th = crate::theme::live(ui.ctx());
@@ -697,6 +700,7 @@ impl CommitPanel {
         // Amend with nothing picked rewrites just the message.
         let something = scope.files > 0 || amend;
         let ready = cwd.is_some()
+            && locked.is_none()
             && !scope.conflicts
             && something
             && !blank
@@ -721,7 +725,7 @@ impl CommitPanel {
             "Commit and Push…"
         };
         let provider = crate::config::live(ui.ctx()).title_provider;
-        let can_draft = cwd.is_some() && scope.files > 0 && !writing;
+        let can_draft = cwd.is_some() && locked.is_none() && scope.files > 0 && !writing;
         let draft_hint = format!(
             "Draft a message from the diff of {what} with {} (Settings: session-title provider). Replaces the text below.",
             ai_oneshot::program(provider)
@@ -754,7 +758,9 @@ impl CommitPanel {
             need > ui.available_width()
         };
         ui.horizontal(|ui| {
-            let why = if scope.conflicts {
+            let why = if let Some(locked) = locked {
+                locked
+            } else if scope.conflicts {
                 "Resolve the conflicts first"
             } else if !something {
                 "Nothing to commit"
@@ -850,7 +856,7 @@ impl CommitPanel {
                     let r = ui
                         .add_enabled(can_draft, egui::Button::new("AI message"))
                         .on_hover_text(&draft_hint)
-                        .on_disabled_hover_text("Nothing to commit");
+                        .on_disabled_hover_text(locked.unwrap_or("Nothing to commit"));
                     if r.clicked()
                         && let Some(cwd) = cwd
                     {
@@ -881,11 +887,13 @@ impl CommitPanel {
         ui.horizontal(|ui| {
             let r = ui
                 .add_enabled(
-                    !scope.unborn && !scope.merging && !writing,
+                    locked.is_none() && !scope.unborn && !scope.merging && !writing,
                     egui::Checkbox::new(&mut self.amend, "Amend"),
                 )
                 .on_hover_text("Rewrite the last commit instead of adding a new one")
-                .on_disabled_hover_text(if scope.merging {
+                .on_disabled_hover_text(if let Some(locked) = locked {
+                    locked
+                } else if scope.merging {
                     "Not while merging"
                 } else {
                     "No commit to amend yet"
@@ -1369,7 +1377,7 @@ mod tests {
             |ui| {
                 let scope = Scope::default();
                 let base = egui::Id::new("commit-test");
-                used = panel.show(ui, rect, None, &scope, base).0;
+                used = panel.show(ui, rect, None, &scope, base, None).0;
             },
         );
         used

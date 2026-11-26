@@ -21,6 +21,8 @@ pub(super) enum Glyph {
     Chevron,
     /// Three dots: the overflow menu where a ">" would look odd.
     Dots,
+    /// The Site strip's pin.
+    Pin,
 }
 
 impl Glyph {
@@ -35,6 +37,7 @@ impl Glyph {
             Glyph::Collapse => material::UNFOLD_LESS,
             Glyph::Chevron => material::CHEVRON_RIGHT,
             Glyph::Dots => material::MORE_HORIZ,
+            Glyph::Pin => material::PUSH_PIN,
         }
     }
 }

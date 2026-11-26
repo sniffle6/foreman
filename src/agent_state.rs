@@ -110,6 +110,10 @@ impl AgentStateSlot {
         }
     }
 
+    pub fn state(&self) -> Option<AgentState> {
+        self.state
+    }
+
     pub fn clear_finished(&mut self) {
         self.finished = false;
     }

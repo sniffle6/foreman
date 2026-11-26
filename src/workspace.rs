@@ -167,7 +167,13 @@ pub enum ContentSnap {
     /// Restore against the owning project directory, without cached Git data.
     GitHistory,
     /// The Git Changes window; restore re-reads the working tree.
-    GitChanges,
+    GitChanges {
+        /// The Site it is pinned to. Absent while it follows the focused
+        /// terminal, so an unpinned window writes nothing new and files
+        /// from before Sites load unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<PinSnap>,
+    },
     /// The per-project Diff window and its target; restore re-reads from Git.
     /// A target whose commit is gone restores into the error state.
     GitDiff {
@@ -192,6 +198,16 @@ pub enum ContentSnap {
     Image {
         path: PathBuf,
     },
+}
+
+/// A pinned Git Changes window's Site. Local saves no path: it is the
+/// Project's directory. A Remote that is gone by restore stays pinned and
+/// shows the error; it never falls back to Local.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "on")]
+pub enum PinSnap {
+    Local,
+    Remote { remote: String, dir: String },
 }
 
 /// Layout tree node. `dir` is `"H"` or `"V"` for splits.

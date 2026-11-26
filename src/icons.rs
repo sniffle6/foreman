@@ -67,9 +67,13 @@ pub mod material {
         "material-more_horiz",
         include_str!("../assets/icons/material/more_horiz.svg"),
     );
-    /// All eight, for the rasterization test.
+    pub const PUSH_PIN: (&str, &str) = (
+        "material-push_pin",
+        include_str!("../assets/icons/material/push_pin.svg"),
+    );
+    /// All nine, for the rasterization test.
     #[cfg(test)]
-    pub const ALL: [(&str, &str); 8] = [
+    pub const ALL: [(&str, &str); 9] = [
         REFRESH,
         UPLOAD,
         ADD,
@@ -78,6 +82,7 @@ pub mod material {
         UNFOLD_LESS,
         CHEVRON_RIGHT,
         MORE_HORIZ,
+        PUSH_PIN,
     ];
 }
 

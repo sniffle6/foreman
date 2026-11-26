@@ -9,10 +9,12 @@ mod file_tree;
 mod git;
 mod push;
 mod scope;
+mod strip;
 mod toolbar;
 pub(crate) mod watch;
 pub use changes::ChangesView;
 pub use diff_view::{DiffTarget, DiffView, Stage};
+pub(crate) use git::Site;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::{
@@ -610,6 +612,8 @@ fn pill_text(n: usize) -> String {
 /// windows; drained by `WindowManager::drain_history_acts` after the draw pass.
 pub enum HistoryAct {
     OpenDiff(DiffTarget),
+    /// Git Changes was unpinned: give it the last focused terminal's Site.
+    FollowAgain,
 }
 
 pub struct HistoryView {
@@ -992,6 +996,26 @@ impl HistoryView {
         }
         pick
     }
+    /// The Site strip. History reads this PC only for now, and says so
+    /// even while Git Changes beside it shows a Remote.
+    fn strip(&mut self, ui: &mut egui::Ui, rect: egui::Rect, zoom: crate::view_scale::ViewScale) {
+        let dir = self
+            .cwd
+            .as_ref()
+            .map_or_else(|| "no directory".to_owned(), |d| d.display().to_string());
+        let bar = strip::Strip {
+            name: "Local",
+            dir: &dir,
+            tip: "Git History reads this PC's checkout only. History on a Remote is not built yet;                   Git Changes can follow a Remote.",
+            pin: None,
+            pin_hint: "",
+            refresh: None,
+            note: Some("History is this PC only"),
+        };
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        zoom.apply(&mut ui);
+        strip::show(&mut ui, rect, &bar, zoom.factor());
+    }
     pub fn show(&mut self, ui: &mut egui::Ui, rect: egui::Rect, active: bool, base: egui::Id) {
         let refocused = active && !self.was_active;
         self.was_active = active;
@@ -1002,10 +1026,19 @@ impl HistoryView {
         let rescroll = (s != self.scale).then(|| self.scroll_y * s / self.scale);
         self.scale = s;
         ui.painter().rect_filled(rect, 0.0, th.bg);
+        let outer = rect.shrink(zoom.px(8.0));
+        self.strip(ui, outer, zoom);
+        let body = egui::Rect::from_min_max(
+            egui::pos2(
+                outer.left(),
+                (outer.top() + zoom.px(strip::STRIP_H)).min(outer.bottom()),
+            ),
+            outer.max,
+        );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(base)
-                .max_rect(rect.shrink(zoom.px(8.0)))
+                .max_rect(body)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         child.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -1523,9 +1556,17 @@ mod tests {
                 );
             }
         };
-        click(&mut view, &mut frame, egui::pos2(250.0, 45.0));
+        click(
+            &mut view,
+            &mut frame,
+            egui::pos2(250.0, 45.0 + strip::STRIP_H),
+        );
         assert_eq!(view.details.selected(), Some("first"));
-        click(&mut view, &mut frame, egui::pos2(250.0, 73.0));
+        click(
+            &mut view,
+            &mut frame,
+            egui::pos2(250.0, 73.0 + strip::STRIP_H),
+        );
         assert_eq!(view.details.selected(), Some("second"));
         let refresh = view.refresh_btn.center();
         click(&mut view, &mut frame, refresh);
