@@ -2640,4 +2640,33 @@ mod tests {
         view.follow(local);
         assert!(view.commit.notice().is_none(), "nor afterwards");
     }
+
+    /// An open push dialog belongs to the Site it was opened on: a Site
+    /// change drops it, whether its read is in or still running, and a
+    /// running read is cancelled with it (on a Remote, its ssh), so its Push
+    /// can never land on another Site.
+    #[test]
+    fn a_site_change_drops_an_open_push_dialog() {
+        let repo = repo();
+        git(repo.path(), &["remote", "add", "origin", "nowhere:repo"]);
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let local = git::Site::Local(repo.path().to_path_buf());
+        let mut view = ChangesView::new(Some(repo.path().to_path_buf()));
+        view.follow = watch::Follow::off();
+        let mut loaded = PushDialog::open(&ctx, local.clone());
+        assert!(loaded.settle(), "the dialog's read did not finish");
+        view.push = Some(loaded);
+        view.follow(on_box("~/app"));
+        assert!(view.push.is_none(), "a loaded dialog is dropped");
+        let stopped = flag();
+        view.push = Some(PushDialog::hung(&ctx, stopped.clone()));
+        view.follow(local);
+        assert!(view.push.is_none(), "a dialog mid-read is dropped");
+        let deadline = Instant::now() + crate::git_history::BACKGROUND_DEADLINE;
+        while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stopped.load(Ordering::Relaxed), "its read was cancelled");
+    }
 }

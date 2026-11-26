@@ -606,12 +606,17 @@ impl<'a> Reads<'a> {
             _ => Err(GitError::Io(CLOSED.into())),
         }
     }
-    /// A read answered with its trimmed stdout, which must be text. On a
-    /// Remote a failure is `Failed` with no text: its stderr stays there.
-    pub(super) fn ask(&mut self, args: &[&str]) -> Result<String, GitError> {
+    /// A read answered with its trimmed stdout, which must be text, or
+    /// `None` when git exited non-zero (its stderr is dropped, as a probe's
+    /// is). An `Err` is never git's answer: the link, the shell there, a
+    /// cancel or a timeout ended the read, and it says so.
+    pub(super) fn ask(&mut self, args: &[&str]) -> Result<Option<String>, GitError> {
         if let At::Local(site) = &self.at {
-            let out = output(site, args, self.cancel, ANSWER_CAP, self.timeout)?;
-            return Ok(String::from_utf8_lossy(&out).trim().to_owned());
+            return match output(site, args, self.cancel, ANSWER_CAP, self.timeout) {
+                Ok(out) => Ok(Some(String::from_utf8_lossy(&out).trim().to_owned())),
+                Err(GitError::Failed(_)) => Ok(None),
+                Err(e) => Err(e),
+            };
         }
         let request = request(b'p', args)?;
         let link = self.link()?;
@@ -619,7 +624,7 @@ impl<'a> Reads<'a> {
         if answer.is_err() {
             self.at = At::Closed;
         }
-        answer?.ok_or_else(|| GitError::Failed(String::new()))
+        answer
     }
     /// The last read: all of its stdout (at most `cap` bytes kept), failing
     /// with git's stderr, as [`output`].
@@ -1388,11 +1393,12 @@ mod tests {
     /// `Reads` over a real `sh` running the dialogue script, `git` swapped
     /// for a shell function: each read gets its arguments intact (empty,
     /// spaced, quoted, a leading dash), its stdout trimmed and its stderr
-    /// gone; a failing read is `Failed` with no text; a later read can use
-    /// an earlier answer; the last read's bytes come back untouched, or its
-    /// stderr when it fails. A shell that prints first, or a directory that
-    /// is not there, fails the read with why. Skips when `sh` is not on
-    /// PATH.
+    /// gone; a read git answers no to is `None`; a later read can use an
+    /// earlier answer; the last read's bytes come back untouched, or its
+    /// stderr when it fails. A shell that prints first, a directory that is
+    /// not there, an answer past the cap, or a shell that dies between
+    /// requests fails the read with why, never as a `None`. Skips when `sh`
+    /// is not on PATH.
     #[test]
     fn a_real_sh_answers_reads_one_at_a_time() {
         let have_sh = Command::new("sh")
@@ -1410,7 +1416,10 @@ mod tests {
             upstream) [ \"$2\" = refs/heads/main ] && printf 'origin' ;; \
             no) echo nope >&2; return 1 ;; \
             log) printf 'a\\0b c\\0' ;; \
-            bad) echo 'fatal: bad revision' >&2; return 128 ;; esac; }\n";
+            bad) echo 'fatal: bad revision' >&2; return 128 ;; \
+            big) printf '%070000d' 0 ;; \
+            die) (sleep 0.2; echo 'the shell there went away' >&3; kill $$) >/dev/null & \
+                printf 'bye' ;; esac; }\n";
         let exec = "exec git --no-pager \"$@\" </dev/null; fi";
         let never = flag(false);
         let over = |dir: &str, before: &str| {
@@ -1423,21 +1432,20 @@ mod tests {
             .env("HOME", home.path().to_string_lossy().replace('\\', "/"));
             Reads::over(cmd, &never, Duration::from_secs(30))
         };
+        let answer = |reads: &mut Reads, args: &[&str]| reads.ask(args).unwrap().unwrap();
         let mut reads = over("~", "");
         assert_eq!(
-            reads
-                .ask(&["args", "", "-x y", "it's \"so\"", "."])
-                .unwrap(),
+            answer(&mut reads, &["args", "", "-x y", "it's \"so\"", "."]),
             "[][-x y][it's \"so\"][.]"
         );
-        let branch = reads.ask(&["branch"]).unwrap();
+        let branch = answer(&mut reads, &["branch"]);
         assert_eq!(branch, "main");
         let local = format!("refs/heads/{branch}");
-        assert_eq!(reads.ask(&["upstream", &local]).unwrap(), "origin");
-        assert_eq!(reads.ask(&["no"]), Err(GitError::Failed(String::new())));
+        assert_eq!(answer(&mut reads, &["upstream", &local]), "origin");
+        assert_eq!(reads.ask(&["no"]), Ok(None), "git answered no");
         assert_eq!(reads.last(&["log"], 1024).unwrap(), b"a\0b c\0");
         let mut reads = over("~", "");
-        reads.ask(&["branch"]).unwrap();
+        answer(&mut reads, &["branch"]);
         assert_eq!(
             reads.last(&["bad"], 1024),
             Err(GitError::Failed("fatal: bad revision".into()))
@@ -1448,10 +1456,25 @@ mod tests {
             matches!(noisy.ask(&["branch"]), Err(GitError::Io(why)) if why.contains("startup file"))
         );
         assert!(matches!(noisy.ask(&["branch"]), Err(GitError::Io(why)) if why == CLOSED));
+        // A missing directory is the shell's failure, never a "no".
         let gone = over("~/not here", "").ask(&["branch"]);
         assert!(
             matches!(&gone, Err(GitError::Failed(why)) if why.contains("not here")),
             "{gone:?}"
+        );
+        // An answer past the cap ends the link.
+        let mut big = over("~", "");
+        assert_eq!(big.ask(&["big"]), Err(GitError::TooLarge));
+        assert!(matches!(big.ask(&["branch"]), Err(GitError::Io(why)) if why == CLOSED));
+        // The shell dies between two requests: the next read is its
+        // failure, with what it printed, not an answer.
+        let mut dying = over("~", "exec 3>&2\n");
+        assert_eq!(answer(&mut dying, &["die"]), "bye");
+        std::thread::sleep(Duration::from_millis(1500));
+        let dead = dying.ask(&["branch"]);
+        assert!(
+            matches!(&dead, Err(GitError::Failed(why)) if why.contains("went away")),
+            "{dead:?}"
         );
     }
 }

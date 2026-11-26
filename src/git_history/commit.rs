@@ -39,6 +39,9 @@ const CANCEL_PUSH: &str = "Stop the push; the commit stays and can be pushed aga
 /// On a Remote the same control only ends the wait: killing the local ssh
 /// leaves git there running (the spec's experiment 2), so it is not Cancel.
 const STOP_WAITING: &str = "Stop waiting";
+/// Why Commit and Push… is off while a push runs: the dialog would open,
+/// then its push could not start beside the one in flight.
+const PUSH_IN_FLIGHT: &str = "A push is still running: let it finish, or stop it, first";
 const STOP_WAITING_HINT: &str =
     "Stop waiting for the push. Git on the Remote keeps going, so it may still land there";
 
@@ -631,6 +634,19 @@ pub(super) struct Scope {
     pub(super) unborn: bool,
 }
 
+/// Why Commit and Push… is off, or `None` when it is on: what keeps Commit
+/// off (`why`, when not `ready`), else a push already in flight. One push
+/// at a time, on either Site; a Remote's can run for minutes.
+fn push_off<'a>(ready: bool, pushing: bool, why: &'a str) -> Option<&'a str> {
+    if !ready {
+        Some(why)
+    } else if pushing {
+        Some(PUSH_IN_FLIGHT)
+    } else {
+        None
+    }
+}
+
 /// What the Site allows the panel beyond what the scope does.
 #[derive(Default)]
 pub(super) struct Limits<'a> {
@@ -865,7 +881,6 @@ impl CommitPanel {
         };
         let provider = crate::config::live(ui.ctx()).title_provider;
         let can_draft = site.is_some() && scope.files > 0 && !writing;
-        let can_push = ready;
         let draft_hint = format!(
             "Draft a message from the diff of {what} with {} (Settings: session-title provider). Replaces the text below.",
             ai_oneshot::program(provider)
@@ -918,6 +933,8 @@ impl CommitPanel {
             };
             let ok_commit = format!("{verb} {what} (Ctrl+Enter)");
             let ok_push = format!("{verb} {what}, then review the push");
+            let no_push = push_off(ready, pushing, why);
+            let can_push = no_push.is_none();
             if hint(
                 ui.add_enabled(ready, egui::Button::new(commit_label)),
                 &ok_commit,
@@ -942,7 +959,7 @@ impl CommitPanel {
                 };
                 let ai = self.ai.is_some();
                 let mut tools = vec![
-                    tool(push_label, if can_push { &ok_push } else { why }, can_push),
+                    tool(push_label, no_push.unwrap_or(&ok_push), can_push),
                     if ai {
                         tool("Cancel", "Stop writing the message", true)
                     } else {
@@ -967,7 +984,11 @@ impl CommitPanel {
                 return;
             }
             let push = ui.add_enabled(can_push, egui::Button::new(push_label));
-            if hint(push, &ok_push).clicked() {
+            let push = match no_push {
+                Some(no) => push.on_disabled_hover_text(no),
+                None => push.on_hover_text(&ok_push),
+            };
+            if push.clicked() {
                 commit = Some(true);
             }
             if let Some(doing) = doing {
@@ -1052,6 +1073,7 @@ impl CommitPanel {
         }
         if let (Some(push), Some(site)) = (commit, site)
             && limits.no_commit.is_none()
+            && !(push && pushing)
         {
             let write = Write::Commit {
                 message: self.message.clone(),
@@ -2038,5 +2060,21 @@ mod tests {
             assert!(!panel.cancel_push(), "nothing left to stop");
         }
         assert!(STOP_WAITING_HINT.contains("may still land"));
+    }
+
+    /// Commit and Push… is off while a push is in flight, on either Site,
+    /// and says why; whatever keeps Commit off comes first.
+    #[test]
+    fn commit_and_push_waits_for_a_push_in_flight() {
+        assert_eq!(push_off(true, false, "Busy"), None);
+        assert_eq!(push_off(true, true, "Busy"), Some(PUSH_IN_FLIGHT));
+        assert_eq!(
+            push_off(false, true, "Write a commit message"),
+            Some("Write a commit message")
+        );
+        assert_eq!(
+            push_off(false, false, "Nothing to commit"),
+            Some("Nothing to commit")
+        );
     }
 }

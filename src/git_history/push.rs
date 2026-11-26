@@ -73,16 +73,13 @@ pub(super) fn target(site: &Site, cancel: &Arc<AtomicBool>) -> Result<Target, St
 }
 
 /// Where a push goes, read through `reads`. Each read needs the one before,
-/// which is why they are `Reads`. A read that fails as git is an answer
-/// (no branch, no origin, no such ref); anything else (ssh, a cancel) ends
-/// it with its own text.
+/// which is why they are `Reads`. A read git answered no to is an answer (no
+/// branch, no origin, no such ref); an `Err` (ssh, the shell there, a
+/// cancel) ends it with its own text, never one of those.
 fn resolve(reads: &mut git::Reads) -> Result<Target, String> {
-    let branch = match reads.ask(&["symbolic-ref", "--short", "-q", "HEAD"]) {
-        Ok(branch) => branch,
-        Err(GitError::Failed(_)) => {
-            return Err("Detached HEAD: check out a branch to push".to_owned());
-        }
-        Err(e) => return Err(e.to_string()),
+    let ask = |reads: &mut git::Reads, args: &[&str]| reads.ask(args).map_err(|e| e.to_string());
+    let Some(branch) = ask(reads, &["symbolic-ref", "--short", "-q", "HEAD"])? else {
+        return Err("Detached HEAD: check out a branch to push".to_owned());
     };
     let local = format!("refs/heads/{branch}");
     // Unit separators, not NULs: on a Remote this answer is shell text.
@@ -92,7 +89,8 @@ fn resolve(reads: &mut git::Reads) -> Result<Target, String> {
             "--format=%(upstream:remotename)%1f%(upstream:remoteref)%1f%(upstream)",
             &local,
         ])
-        .map_err(|e| format!("Cannot read the upstream: {e}"))?;
+        .map_err(|e| format!("Cannot read the upstream: {e}"))?
+        .ok_or("Cannot read the upstream: Git could not list this branch")?;
     let fields: Vec<&str> = upstream.split('\u{1f}').collect();
     let (remote, remote_branch, tracking, tracked) = match fields[..] {
         [".", ..] => {
@@ -108,24 +106,16 @@ fn resolve(reads: &mut git::Reads) -> Result<Target, String> {
             (names.0, names.1, tracking.to_owned(), true)
         }
         _ => {
-            match reads.ask(&["remote", "get-url", "origin"]) {
-                Ok(_) => {}
-                Err(GitError::Failed(_)) => {
-                    return Err(
-                        "This branch has no upstream and there is no remote named origin".into(),
-                    );
-                }
-                Err(e) => return Err(e.to_string()),
+            if ask(reads, &["remote", "get-url", "origin"])?.is_none() {
+                return Err(
+                    "This branch has no upstream and there is no remote named origin".into(),
+                );
             }
             let tracking = format!("refs/remotes/origin/{branch}");
             ("origin".to_owned(), branch.clone(), tracking, false)
         }
     };
-    let new = match reads.ask(&["rev-parse", "--verify", "-q", &tracking]) {
-        Ok(_) => false,
-        Err(GitError::Failed(_)) => true,
-        Err(e) => return Err(e.to_string()),
-    };
+    let new = ask(reads, &["rev-parse", "--verify", "-q", &tracking])?.is_none();
     Ok(Target {
         branch,
         remote,
@@ -141,11 +131,19 @@ fn resolve(reads: &mut git::Reads) -> Result<Target, String> {
 pub(super) const RETRY: &str =
     "The commit already landed; push it again from Push… in the toolbar above the changes";
 
-/// What follows every push on a Remote that stopped without an answer:
-/// killing the local ssh does not stop git there (the spec's experiment 2:
-/// the push carried on and landed).
-pub(super) const MAY_LAND: &str = "It may still complete on the Remote: open Push… again \
-     in a minute to see whether anything is left to push";
+/// What follows a push on a Remote that stopped without an answer: killing
+/// the local ssh does not stop git there (the spec's experiment 2: the push
+/// carried on and landed). Like `RETRY`, it says the commit is in.
+pub(super) const MAY_LAND: &str = "The commit already landed, and the push may still \
+     complete on the Remote: open Push… in the toolbar again in a minute to see whether \
+     anything is left to push";
+
+/// ssh's own failure (exit 255) during a push: it may never have connected
+/// (sign-in, host key, the connect timeout), or the link died mid-push (the
+/// keep-alive), so the push may or may not have started.
+pub(super) const LINK_FAILED: &str = "The connection to the Remote failed, so the push may or \
+     may not have started there. The commit already landed: open Push… in the toolbar again \
+     to see whether anything is left to push";
 
 /// Worker-only: push `target` at `site`, exactly as the dialog showed it.
 /// `cancel` kills the push and its whole process tree; so does
@@ -182,10 +180,7 @@ fn pushed(
         Err(GitError::Cancelled) if remote => {
             Err(format!("Stopped waiting for the push. {MAY_LAND}"))
         }
-        // The keep-alive ending a dead link lands here too.
-        Err(e @ GitError::Ssh(_)) => Err(format!(
-            "The connection to the Remote failed during the push. {MAY_LAND}\n{e}"
-        )),
+        Err(e @ GitError::Ssh(_)) => Err(format!("{LINK_FAILED}\n{e}")),
         Err(GitError::TimedOut) => Err(format!(
             "The push timed out after {} minutes. {RETRY}",
             PUSH_TIMEOUT.as_secs() / 60
@@ -254,6 +249,37 @@ impl PushDialog {
     pub(super) fn open(ctx: &egui::Context, site: Site) -> Self {
         Self {
             load: Some(Job::start(ctx, move |cancel| outgoing(&site, cancel))),
+            outgoing: None,
+        }
+    }
+    /// Block until the read is in, as `show` would take it. Whether it is.
+    #[cfg(test)]
+    pub(super) fn settle(&mut self) -> bool {
+        let deadline = std::time::Instant::now() + crate::git_history::BACKGROUND_DEADLINE;
+        while let Some(load) = &self.load {
+            if let Some(reply) = load.poll() {
+                self.outgoing = Some(reply.unwrap_or_else(|| Err("Git worker stopped".into())));
+                self.load = None;
+            } else if std::time::Instant::now() > deadline {
+                return false;
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        true
+    }
+    /// A dialog whose read runs until cancelled, then sets `stopped`.
+    #[cfg(test)]
+    pub(super) fn hung(ctx: &egui::Context, stopped: Arc<AtomicBool>) -> Self {
+        use std::sync::atomic::Ordering;
+        Self {
+            load: Some(Job::start(ctx, move |cancel| {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                stopped.store(true, Ordering::Relaxed);
+                Err("cancelled".into())
+            })),
             outgoing: None,
         }
     }
@@ -580,7 +606,7 @@ mod tests {
         let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
         let log = tempfile::tempdir().unwrap();
         let log = log.path().join("git.log");
-        let over_sh = |cancel: &Arc<AtomicBool>| {
+        let over_sh = |cancel: &Arc<AtomicBool>, leaf: &str| {
             let _ = std::fs::remove_file(&log);
             let script = git::dialogue_script(&format!("~/{leaf}"));
             let exec = "exec git --no-pager \"$@\" </dev/null; fi";
@@ -596,7 +622,7 @@ mod tests {
             (read, ran)
         };
         let same = |want: &[&str]| {
-            let (there, ran) = over_sh(&never());
+            let (there, ran) = over_sh(&never(), &leaf);
             assert_eq!(there, outgoing(dir, &never()));
             let want: Vec<String> = want.iter().map(|c| format!("--no-pager {c}")).collect();
             assert_eq!(ran.lines().collect::<Vec<_>>(), want);
@@ -640,8 +666,17 @@ mod tests {
         assert!(err.starts_with("Detached HEAD"), "{err}");
         // A cancel ends it before anything starts.
         let cancelled = Arc::new(AtomicBool::new(true));
-        let (read, ran) = over_sh(&cancelled);
+        let (read, ran) = over_sh(&cancelled, &leaf);
         assert_eq!(read.unwrap_err(), "Git cancelled");
+        assert_eq!(ran, "");
+        // No such directory there: the shell's own words, not "Detached
+        // HEAD", and no git ran.
+        let (read, ran) = over_sh(&never(), "not here");
+        let err = read.unwrap_err();
+        assert!(
+            err.contains("not here") && !err.contains("Detached"),
+            "{err}"
+        );
         assert_eq!(ran, "");
     }
 
@@ -698,17 +733,18 @@ mod tests {
             say(true, GitError::Cancelled),
             format!("Stopped waiting for the push. {MAY_LAND}")
         );
-        let dead = say(
-            true,
-            GitError::Ssh("Timeout, server box not responding.".into()),
-        );
-        assert_eq!(
-            dead,
-            format!(
-                "The connection to the Remote failed during the push. {MAY_LAND}\n\
-                 Timeout, server box not responding."
-            )
-        );
+        // Never connected, or the keep-alive ended a dead link: the same
+        // words, and ssh's own text after them.
+        for ssh in [
+            "Timeout, server box not responding.",
+            "andy@box: Permission denied (publickey).",
+        ] {
+            assert_eq!(
+                say(true, GitError::Ssh(ssh.into())),
+                format!("{LINK_FAILED}\n{ssh}")
+            );
+        }
+        assert!(MAY_LAND.starts_with("The commit already landed"));
         assert_eq!(
             say(false, GitError::TimedOut),
             format!("The push timed out after 5 minutes. {RETRY}")
