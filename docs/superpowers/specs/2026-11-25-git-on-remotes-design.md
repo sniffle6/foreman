@@ -255,9 +255,44 @@ foreman uses. Read-only.
 - Earlier the same day, a real `git push` of a throwaway branch from that
   Remote succeeded non-interactively and was cleaned up.
 
+## Results, 2026-11-25, experiment 1, Windows OpenSSH
+
+Passed. Same Remote and directory, through
+`C:\Windows\System32\OpenSSH\ssh.exe` (OpenSSH_for_Windows_9.5p2) with
+`-T -o BatchMode=yes -o ConnectTimeout=8` and the `remote::posix_line` wrap.
+ssh was started by a Python process with an argv and byte pipes, no shell
+and no PowerShell pipeline, which is how foreman starts it. Read-only; the
+checkout was left at `main...origin/main`.
+
+- `git --no-pager status --porcelain=v2 -z --branch` returned the four
+  branch records NUL-separated, no CR, nothing before or after, identical
+  over five runs, stderr empty. Median 293 ms; a bare connect (`true`) was
+  287 ms. So a command costs one connect and git itself is in the noise.
+- Without a login shell: `git` is `/usr/bin/git` (2.47.3), PATH is the
+  plain system one, and `GIT_TERMINAL_PROMPT=0 git ls-remote --heads origin`
+  exited 0 against an https origin. `git credential fill` for the origin's
+  host returned a password, so the helper really runs there and the
+  ls-remote did not pass only because the repository is readable.
+- Correction to the first Results: the helper is not `credential.helper`.
+  It is the host-scoped `credential.https://github.com.helper`, set to
+  `!/usr/bin/gh auth git-credential` (what `gh auth setup-git` writes). It
+  is absolute and executable. Anything that wants to know "can this Remote
+  push" must not read `credential.helper` alone; it comes back empty here.
+- Stdin arrived byte for byte, compared as hex from `od` on the Remote: a
+  NUL-separated path list (spaces, UTF-8, an embedded LF, CR LF, 0x1A, a
+  leading dash, shell metacharacters), all 256 byte values, 1 MiB of random
+  bytes, and empty input. Nothing added, dropped or translated; 0x1A does
+  not end the stream. Paths travel as the spec says.
+
+Not run: git itself consuming the list (`--pathspec-from-file=-`) on the
+Remote. Every command that takes it writes, and this run was read-only. It
+is the same git reading the same bytes, so it is covered by experiment 3's
+commit or the first write card, not assumed here.
+
 ## Experiments that gate the build
 
-1. The same three checks through `C:\Windows\System32\OpenSSH\ssh.exe`,
+1. *Passed, see the Results above.* The same three checks through
+   `C:\Windows\System32\OpenSSH\ssh.exe`,
    which is what foreman spawns. Its stdin handling is the one that matters.
    A failure of the NUL list changes how paths travel.
 2. Kill the local `ssh` during a slow `git push` on the Remote and check

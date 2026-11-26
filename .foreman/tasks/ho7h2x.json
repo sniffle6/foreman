@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "ho7h2x",
+  "title": "Git History on a Remote",
+  "body": "Git History shows a Remote Site the way Git Changes does: it follows the last focused terminal's Site unless pinned, and its reads go through the seam. Until this card, History stays on Local and its strip says so. This is after the first cut (the reads, writes, push and diff cards), which ships without it.\nSpec: docs/superpowers/specs/2026-11-25-git-on-remotes-design.md (read Decisions, Following and pinning, The seam, Cost, Persistence)\nBlocked by: Git Changes reads on a Remote: strip, follow and pin, refresh, unreachable and Windows states (the real edge). Ordered last on purpose.\n\nFiles:\n- src/wm.rs: HistoryView::new, ContentSnap::GitHistory (the pinned Site field arrives with the Changes reads card).\n- src/git_history: the History view's reads, and watch (a Remote Site gets what Follow::off gives a view today).\n- src/git_history/git.rs: the seam.\n\nRules that are easy to get wrong:\n- One ssh per git command, about 0.3 s each. Count the git calls a History refresh and a commit selection make today and join them; nothing on a Remote runs per frame, per keystroke or on hover, and that includes loading more log rows while scrolling.\n- Remove the stays-on-Local wording from the History strip.\n- Unreachable, not-a-repository and Windows-Remote states match Git Changes.\n\nDone when:\n- Follow and pin tests cover a History window.\n- Snapshot round trip for GitHistory with and without a pinned Site, and an old snapshot with no Site field.\n- Local History is unchanged; existing tests pass.\n- No automated test reaches a real Remote. Say in the final report what was and was not checked against one.\nGate: cargo test --target-dir target/agent",
+  "state": "backlog",
+  "planned": {
+    "name": "git-on-remotes",
+    "wave": 7
+  },
+  "created": "2026-11-26T03:13:04Z",
+  "updated": "2026-11-26T03:13:04Z"
+}

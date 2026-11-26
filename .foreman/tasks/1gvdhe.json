@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "1gvdhe",
+  "title": "Push and the push dialog on a Remote",
+  "body": "Push, and Commit and Push, from a Remote Changes window push the Remote's checkout to the Remote's origin with whatever git there is set up with. The push dialog is unchanged and reads through the seam.\nSpec: docs/superpowers/specs/2026-11-25-git-on-remotes-design.md (read Decisions, The seam, Cost, UI, the Results sections)\nBlocked by: Git Changes writes on a Remote: Add to VCS, Mark Resolved, Rollback, Commit\n\nFiles:\n- The push dialog and the push write under src/git_history (changes.rs, commit.rs, git.rs write).\n\nRules that are easy to get wrong:\n- Foreman holds no credentials and forwards none. This PC's credential helper never travels. Do not add agent forwarding or any -o that sends a secret.\n- The push dialog's reads are joined into one script on a Remote: one ssh connect per dialog open, not one per git call.\n- A failed push shows what git on the Remote printed, in the same notice a local failure uses. Fixing the Remote's credentials is a non-goal.\n- Cancel and timeout kill the local ssh. Whether the remote git push dies with it is experiment 2: read its result in the spec. If the remote git survives, the control is labelled stop waiting, not hidden.\n- Do not decide whether a Remote can push by reading credential.helper: on the test Remote it is empty and the real helper is host-scoped (credential.https://github.com.helper). Just push and show what git says.\n\nDone when:\n- The builder's table covers the push dialog's joined read and the push command.\n- A Site change while a push runs does not redirect it; the result is reported against the Site it started on.\n- Local push and the local push dialog are unchanged; existing tests pass.\n- No automated test reaches a real Remote. Say in the final report what was and was not checked against one.\nGate: cargo test --target-dir target/agent",
+  "state": "backlog",
+  "planned": {
+    "name": "git-on-remotes",
+    "wave": 5
+  },
+  "created": "2026-11-26T03:13:04Z",
+  "updated": "2026-11-26T03:13:04Z"
+}

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "0hryn3",
+  "title": "The Diff window opened from a Remote Changes window",
+  "body": "A Diff window opened from a Changes window on a Remote Site shows the Remote's diff. It carries the Site it was opened with and keeps it; it does not follow focus.\nSpec: docs/superpowers/specs/2026-11-25-git-on-remotes-design.md (read Following and pinning, The seam, Cost)\nBlocked by: Git Changes reads on a Remote: strip, follow and pin, refresh, unreachable and Windows states (the real edge). Ordered after the writes and push cards only because all three edit the same files.\n\nFiles:\n- src/git_history/diff_view.rs: find every place that reads a working-tree file directly instead of through git and move it onto the seam or gate it by Site. Read the code; do not assume there is none.\n- src/git_history/changes.rs: where the Diff window is opened.\n- src/git_history/git.rs: the seam.\n\nRules that are easy to get wrong:\n- One ssh per git command. Opening a diff is one command where it can be; nothing runs per frame, per keystroke or on hover.\n- The diff parser must not learn which PC it is talking to.\n- A deleted or unreachable Remote shows ssh's or the seam's own error in the Diff window.\n\nDone when:\n- A test shows the Diff window keeps its Site when terminal focus moves.\n- No direct working-tree read is left reachable from a Remote Site.\n- Local diffs are unchanged; existing tests pass.\n- No automated test reaches a real Remote. Say in the final report what was and was not checked against one.\nGate: cargo test --target-dir target/agent",
+  "state": "backlog",
+  "planned": {
+    "name": "git-on-remotes",
+    "wave": 6
+  },
+  "created": "2026-11-26T03:13:04Z",
+  "updated": "2026-11-26T03:13:04Z"
+}

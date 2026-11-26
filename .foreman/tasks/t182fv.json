@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "t182fv",
+  "title": "Experiments 2 and 3 pass and their results are in the spec",
+  "body": "Run by hand, not by a dispatched worker: both write to a real Remote and need the user's go-ahead. This card blocks every Remote-side card. Experiment 1 already passed; its results are in the spec.\nSpec: docs/superpowers/specs/2026-11-25-git-on-remotes-design.md (read Experiments that gate the build, and both Results sections)\nBlocked by: Site, the git script builder, and the seam taking a Site (experiment 3 must go through the real builder, not a hand-written script)\n\nExperiment 2: start a slow git push on the Remote, kill the local ssh, check what is still running there. If the remote git survives, cancel on a Remote push is relabelled stop waiting; write that decision into the spec so the Push card builds the right label.\nExperiment 3: a commit message with quotes, newlines, a leading dash and non-ASCII text, sent through the wrapped script as an -m argument, compared byte for byte with git log -1 --format=%B on the Remote. Do it in a throwaway repository or branch on the Remote and clean up. Also the first place git itself reads the NUL path list from stdin (--pathspec-from-file=- --pathspec-file-nul); experiment 1 proved the bytes arrive but did not run git on them.\nExperiment 4 (git not on the non-login PATH) is not built unless a Remote fails it.\n\nHow: the client is C:\\Windows\\System32\\OpenSSH\\ssh.exe with -T -o BatchMode=yes -o ConnectTimeout=8. Start it from a small Python or Rust process with an argv and byte pipes. A PowerShell pipeline re-encodes stdin and adds newlines. The Remote is Falador; its ssh target is in %APPDATA%\\foreman\\settings.json under remotes. Leave ~/Projects/Android TV Remote at main...origin/main.\n\nDone when:\n- Both experiments have a dated Results heading in the spec with what was run and what came back.\n- A failure is raised with the user before any later card is worked: experiment 3 changes how the message travels, experiment 2 changes the push cancel label.\nGate: none (no code)",
+  "state": "backlog",
+  "planned": {
+    "name": "git-on-remotes",
+    "wave": 2
+  },
+  "created": "2026-11-26T03:13:03Z",
+  "updated": "2026-11-26T03:13:03Z"
+}
