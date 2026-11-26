@@ -12,7 +12,10 @@
 //! (`strip.rs`). Unpinned it follows the last focused terminal of its
 //! Project (`WindowManager`). A Remote has no watch and no timer: it re-reads
 //! when the window becomes active, on Refresh, and when an agent there goes
-//! idle. It is read-only for now: every write and the Diff window are off.
+//! idle. Its writes run there through the seam, at the Site each was
+//! started on. Delete, Add to .gitignore and Show in Explorer need this PC's
+//! files and are off there with a reason; so are Push and the Diff window,
+//! for now.
 use super::commit::{self, CommitPanel, Limits, Scope, Write};
 use super::file_tree::{self, ChangedFile, FileTree, MenuItem, TreeEvent};
 use super::push::{self, PushDialog};
@@ -316,6 +319,9 @@ fn deletable(t: &DiffTarget) -> bool {
     unversioned(t) || (changed(t) && t.status != 'D')
 }
 
+/// Why Commit and Amend are off on a Remote until a read there works.
+const NOT_READ: &str = "Commit waits for a read of the working tree there: Refresh, or Retry above";
+
 /// Why Show in Explorer is off on a Remote.
 const REVEAL_LOCAL: &str = "Explorer shows this PC's files: not on a Remote";
 
@@ -468,23 +474,23 @@ struct Confirm {
     write: Write,
 }
 impl Confirm {
-    fn new(write: Write) -> Option<Self> {
+    /// The confirm for `write`; `remote` names the Remote it runs on.
+    fn new(write: Write, remote: Option<&str>) -> Option<Self> {
         let (title, button, verb, paths) = match &write {
             Write::Rollback { untrack, restore } => {
                 let mut paths: Vec<String> = untrack.iter().chain(restore).cloned().collect();
                 paths.sort();
                 paths.dedup();
-                (
-                    "Rollback Changes",
-                    "Rollback",
-                    "Discard the local changes to",
-                    paths,
-                )
+                let verb = match remote {
+                    Some(name) => format!("Discard the changes on {name} to"),
+                    None => "Discard the local changes to".to_owned(),
+                };
+                ("Rollback Changes", "Rollback", verb, paths)
             }
             Write::Delete(paths) => (
                 "Delete Files",
                 "Delete",
-                "Move to the Recycle Bin",
+                "Move to the Recycle Bin".to_owned(),
                 paths.clone(),
             ),
             _ => return None,
@@ -1006,7 +1012,8 @@ impl ChangesView {
                 }
             }
             Action::Rollback | Action::Delete => {
-                self.confirm = write(targets, action, files).and_then(Confirm::new);
+                let remote = remote_name(&self.site);
+                self.confirm = write(targets, action, files).and_then(|w| Confirm::new(w, remote));
             }
             Action::Add | Action::Resolve | Action::Ignore => {
                 if let Some(write) = write(targets, action, files) {
@@ -1080,8 +1087,11 @@ impl ChangesView {
             outer.max,
         );
         self.identity.update(ui.ctx(), remote_name(&self.site));
+        let on_remote = self.remote().is_some();
+        let read = matches!(self.status, Some(Ok(_)));
         let limits = Limits {
-            no_push: self.remote().is_some().then_some(commit::PUSH_LOCAL),
+            no_commit: (on_remote && !read).then_some(NOT_READ),
+            no_push: on_remote.then_some(commit::PUSH_LOCAL),
             warning: self.identity.warning(),
         };
         // The commit panel is pinned to the bottom; the tree takes the rest.
@@ -1100,7 +1110,8 @@ impl ChangesView {
             // The watch sees the index change; without one, re-read now.
             if outcome.wrote && generation.is_none() {
                 if self.request.is_none() {
-                    self.refresh(panel.ctx(), true);
+                    // A Remote's read is a connect: show it, as `follow_up` does.
+                    self.refresh(panel.ctx(), !on_remote);
                 } else {
                     self.again = true;
                 }
@@ -1133,7 +1144,6 @@ impl ChangesView {
         zoom.apply(&mut ui);
         self.toolbar(&mut ui, scale);
         let busy = self.commit.busy();
-        let on_remote = self.remote().is_some();
         // A dialog owns Enter and Esc while it's up.
         let keys = active && self.confirm.is_none() && self.push.is_none();
         let mut event = None;
@@ -1671,9 +1681,15 @@ mod tests {
         );
         assert!(write(&targets, Action::Add, &[2]).is_none());
         assert!(write(&targets, Action::ShowDiff, &all).is_none());
-        let confirm = Confirm::new(write(&targets, Action::Rollback, &[1]).unwrap()).unwrap();
+        let rollback = || write(&targets, Action::Rollback, &[1]).unwrap();
+        let confirm = Confirm::new(rollback(), None).unwrap();
         assert_eq!(confirm.paths, ["new.rs", "old.rs"]);
-        assert!(Confirm::new(Write::Resolve(Vec::new())).is_none());
+        assert_eq!(confirm.lead, "Discard the local changes to these 2 files?");
+        // On a Remote the one irreversible write there says where.
+        let there = Confirm::new(rollback(), Some("box")).unwrap();
+        assert_eq!(there.lead, "Discard the changes on box to these 2 files?");
+        assert_eq!(there.paths, confirm.paths);
+        assert!(Confirm::new(Write::Resolve(Vec::new()), None).is_none());
     }
 
     fn frame(ctx: &egui::Context, view: &mut ChangesView, active: bool, events: Vec<egui::Event>) {
@@ -2198,6 +2214,140 @@ mod tests {
             )
             .unwrap()
             .is_empty()
+        );
+    }
+
+    /// An open Rollback confirm belongs to the Site it was asked on: a Site
+    /// change drops it, and coming back does not bring it back, so an OK
+    /// can never apply to another Site. On a Remote it names the Remote.
+    #[test]
+    fn a_site_change_drops_an_open_rollback_confirm() {
+        let repo = repo();
+        let dir = repo.path();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+        git(dir, &["commit", "-m", "base"]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let local = git::Site::Local(dir.to_path_buf());
+        let list = || {
+            load(&local, &flag(), None, false, &mut None)
+                .unwrap()
+                .unwrap()
+        };
+        let mut view = ChangesView::new(Some(dir.to_path_buf()));
+        view.follow = watch::Follow::off();
+        view.status = Some(Ok(list()));
+        view.started = Some(Instant::now());
+        view.act(&egui::Context::default(), Action::Rollback, &[0]);
+        let confirm = view.confirm.as_ref().expect("a confirm");
+        assert!(
+            confirm.lead.starts_with("Discard the local changes"),
+            "{}",
+            confirm.lead
+        );
+        view.follow(on_box("~/app"));
+        assert!(view.confirm.is_none(), "dropped on the Site change");
+        // The same list on the Remote asks with the Remote's name.
+        view.status = Some(Ok(list()));
+        view.act(&egui::Context::default(), Action::Rollback, &[0]);
+        let confirm = view.confirm.as_ref().expect("a confirm there");
+        assert_eq!(confirm.lead, "Discard the changes on box to this file?");
+        view.follow(local);
+        assert!(view.confirm.is_none(), "not carried back either");
+    }
+
+    /// A Local write parked while a Remote is shown reports against Local:
+    /// its failure is on Local's panel on return, and the Remote's panel
+    /// never shows it.
+    #[test]
+    fn a_parked_local_write_reports_against_local() {
+        let repo = repo();
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let local = git::Site::Local(repo.path().to_path_buf());
+        let mut view = ChangesView::new(Some(repo.path().to_path_buf()));
+        view.follow = watch::Follow::off();
+        view.start(&ctx, Write::Resolve(vec!["never-was.txt".into()]));
+        assert!(view.commit.busy());
+        view.follow(on_box("~/app"));
+        assert!(!view.commit.busy());
+        assert!(view.kept[&local].commit.busy(), "parked, still Local's");
+        // Frames on the Remote while it finishes; parked, nothing polls it.
+        for _ in 0..20 {
+            frame(&ctx, &mut view, true, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            view.commit.notice().is_none(),
+            "the Remote never hears of it"
+        );
+        view.follow(local);
+        settle_panel(&ctx, &mut view);
+        let notice = view.commit.notice().expect("Local's result");
+        assert!(notice.error, "{notice:?}");
+        assert!(
+            notice.text.starts_with("Cannot mark resolved"),
+            "{notice:?}"
+        );
+        assert!(notice.text.contains("never-was.txt"), "{notice:?}");
+    }
+
+    /// The commit panel on a Remote: no Commit, Commit and Push… or Amend
+    /// until a read there has worked, whatever the message says; Local is
+    /// not gated by its read.
+    #[test]
+    fn a_remote_commits_only_over_a_list_it_read() {
+        let repo = repo();
+        std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
+        git(repo.path(), &["add", "a.txt"]);
+        git(repo.path(), &["commit", "-m", "base"]);
+        std::fs::write(repo.path().join("a.txt"), "b\n").unwrap();
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let local = git::Site::Local(repo.path().to_path_buf());
+        let mut view = ChangesView::new(Some(repo.path().to_path_buf()));
+        view.follow = watch::Follow::off();
+        view.follow(on_box("~/app"));
+        view.commit.message = "reword".into();
+        view.commit.amend = true;
+        // The read fails under test, as an unreachable Remote would.
+        frame(&ctx, &mut view, true, vec![]);
+        settle(&ctx, &mut view, true);
+        assert!(matches!(view.status, Some(Err(_))));
+        let ctrl_enter = |view: &mut ChangesView| {
+            let id = egui::Id::new("changes-test").with("commit-message");
+            ctx.memory_mut(|m| m.request_focus(id));
+            frame(&ctx, view, true, vec![]);
+            frame(
+                &ctx,
+                view,
+                true,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+            );
+        };
+        ctrl_enter(&mut view);
+        assert!(!view.commit.busy(), "no commit into a checkout not shown");
+        // The same list read, and the same keys commit there.
+        view.status = Some(Ok(load(&local, &flag(), None, false, &mut None)
+            .unwrap()
+            .unwrap()));
+        view.recheck();
+        ctrl_enter(&mut view);
+        assert!(
+            view.commit.busy(),
+            "a read list lets Commit go to the Remote"
+        );
+        settle_panel(&ctx, &mut view);
+        let notice = view.commit.notice().expect("its result");
+        assert!(
+            notice.text.ends_with(crate::remote_probe::UNDER_TEST),
+            "{notice:?}"
         );
     }
 

@@ -216,6 +216,26 @@ fn ssh_argv(
     })
 }
 
+/// What git adds to `remote_browse::ssh_args`: a link that dies silently
+/// makes ssh exit 255 by itself within about 45 s, instead of holding a
+/// write (which is never killed here) for as long as TCP takes to notice.
+/// Nothing is killed, so the Remote's git runs on or stops as it would on
+/// any dropped connection.
+const KEEP_ALIVE: [&str; 4] = [
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+];
+
+/// `remote_browse::ssh_args` with [`KEEP_ALIVE`] before the `--`.
+fn git_ssh_args(target: &str, line: String) -> Vec<String> {
+    let mut argv = crate::remote_browse::ssh_args(target, line);
+    let at = argv.iter().position(|a| a == "--").unwrap_or(0);
+    argv.splice(at..at, KEEP_ALIVE.iter().map(|s| s.to_string()));
+    argv
+}
+
 /// Pure: the `ssh` argv for `script` (which runs in `dir` and passes on
 /// `args`), after the checks every Remote command gets.
 fn ssh_wrap<'a>(
@@ -236,7 +256,7 @@ fn ssh_wrap<'a>(
         return Err(GitError::Site("a Git argument holds a NUL byte".into()));
     }
     let line = crate::remote::posix_line(&script());
-    let argv = crate::remote_browse::ssh_args(&r.target, line);
+    let argv = git_ssh_args(&r.target, line);
     if local_line_len(&argv) > LOCAL_LINE_CAP {
         return Err(GitError::Site(
             "the Git command is too long to send to a Remote".into(),
@@ -757,8 +777,9 @@ mod tests {
         }
     }
 
-    /// The argv is `remote_browse::ssh_args` for the Remote's target around
-    /// the `posix_line` wrap; the name resolves without case.
+    /// The argv is `remote_browse::ssh_args` for the Remote's target, plus
+    /// the keep-alive pair, around the `posix_line` wrap; the name resolves
+    /// without case.
     #[test]
     fn a_remote_site_is_one_ssh_with_the_wrapped_script() {
         let args = ["status", "-z"];
@@ -771,20 +792,31 @@ mod tests {
         )
         .unwrap();
         let line = crate::remote::posix_line(&remote_script("~/app", &args, Access::Read));
-        assert_eq!(argv, crate::remote_browse::ssh_args("me@box", line));
+        assert_eq!(argv, git_ssh_args("me@box", line.clone()));
         assert_eq!(
-            argv[..7],
+            argv[..11],
             [
                 "-T",
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=8",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
                 "--",
                 "me@box"
             ]
         );
-        assert_eq!(argv.len(), 8, "the script is one word");
+        assert_eq!(argv.len(), 12, "the script is one word");
+        assert_eq!(argv[11], line);
+        // The browser and the probe keep their own flags.
+        assert!(
+            !crate::remote_browse::ssh_args("me@box", line)
+                .iter()
+                .any(|a| a.starts_with("ServerAlive"))
+        );
     }
 
     /// What the builder refuses, each as `GitError::Site` with nothing
@@ -858,7 +890,7 @@ mod tests {
             &["commit", "-m", &m],
             Access::Write,
         ));
-        let past = local_line_len(&crate::remote_browse::ssh_args("me@box", line));
+        let past = local_line_len(&git_ssh_args("me@box", line));
         assert!(past > LOCAL_LINE_CAP, "{past}");
         assert!(refused(&posix, "box", "~/app", &["commit", "-m", &m]).contains("too long"));
         // The old 100 KiB cap let a 40 KB message through to a spawn failure.

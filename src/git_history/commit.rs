@@ -26,9 +26,10 @@ const AI_MAX_OUTPUT: usize = 16 * 1024;
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// More checked paths than this and the AI draft reads the whole diff.
 const DRAFT_PATHS: usize = 500;
-/// On a Remote, also past this many bytes of checked paths (3 more for
-/// each one's quotes and space): `git diff` takes no pathspec on stdin, so
-/// they ride the ssh command line, and this leaves room under its cap.
+/// On a Remote, also past this many bytes of checked paths as the script
+/// carries them (each quoted, a space before it), before the base64 wrap:
+/// `git diff` takes no pathspec on stdin, so they ride the ssh command
+/// line, and this leaves room under its cap.
 const REMOTE_DRAFT_BYTES: usize = 16 * 1024;
 /// The notice shows at most this many lines, then scrolls.
 const NOTICE_LINES: f32 = 5.0;
@@ -240,10 +241,10 @@ pub(super) fn run(site: &Site, write: &Write, cancel: &Arc<AtomicBool>) -> Repor
         }
     };
     let mut out = String::new();
-    for step in steps(write) {
-        out = match over_paths(site, &step) {
+    for (ran, step) in steps(write).iter().enumerate() {
+        out = match over_paths(site, step) {
             Ok(out) => out,
-            Err(e) => return Report::new(Err(failure(what, e))),
+            Err(e) => return Report::new(Err(step_failure(what, write, ran, e))),
         };
     }
     let Write::Commit { push, .. } = write else {
@@ -260,6 +261,30 @@ pub(super) fn run(site: &Site, write: &Write, cancel: &Arc<AtomicBool>) -> Repor
         push: *push,
         ..Report::new(Ok(summary))
     }
+}
+
+/// A write's notice when its step after `ran` finished ones failed. ssh can
+/// fail after the Remote's git already ran, so its failure is never "it
+/// failed". A Rollback whose untrack step ran says so: those files did
+/// leave the index.
+fn step_failure(what: &str, write: &Write, ran: usize, error: GitError) -> String {
+    let ssh = matches!(error, GitError::Ssh(_));
+    let mut text = if ssh {
+        format!(
+            "{what}: the connection to the Remote failed, and it may have run there \
+             anyway. Refresh to check.\n{error}"
+        )
+    } else {
+        failure(what, error)
+    };
+    if ran > 0 && matches!(write, Write::Rollback { .. }) {
+        text.push_str(if ssh {
+            "\nThe new files did leave the index (still on disk); the rest may not be rolled back."
+        } else {
+            "\nThe new files did leave the index (still on disk); the rest were not rolled back."
+        });
+    }
+    text
 }
 
 pub(super) fn failure(what: &str, error: GitError) -> String {
@@ -373,7 +398,12 @@ fn ignore(cwd: &Path, paths: &[String]) -> Result<String, String> {
 /// The paths a draft's diff names, or `None` for the whole diff: too many
 /// to name, or on a Remote too long for its command line.
 fn named<'a>(site: &Site, paths: Option<&'a [String]>) -> Option<&'a [String]> {
-    let bytes = |p: &[String]| p.iter().map(|p| p.len() + 3).sum::<usize>();
+    // What each costs in the script: quoted (a `'` is four bytes) and a space.
+    let bytes = |p: &[String]| {
+        p.iter()
+            .map(|p| crate::remote::sh_quote(p).len() + 1)
+            .sum::<usize>()
+    };
     paths.filter(|p| {
         p.len() <= DRAFT_PATHS && (matches!(site, Site::Local(_)) || bytes(p) <= REMOTE_DRAFT_BYTES)
     })
@@ -589,6 +619,10 @@ pub(super) struct Scope {
 /// What the Site allows the panel beyond what the scope does.
 #[derive(Default)]
 pub(super) struct Limits<'a> {
+    /// Why Commit, Commit and Push… and Amend are all off here: a Remote
+    /// whose working tree has not been read (or failed to read), so the
+    /// window cannot show what a commit would take.
+    pub(super) no_commit: Option<&'a str>,
     /// Why Commit and Push… is off here; Commit itself still works.
     pub(super) no_push: Option<&'a str>,
     /// A warning over the message box that blocks nothing: a Remote whose
@@ -784,6 +818,7 @@ impl CommitPanel {
         // Amend with nothing picked rewrites just the message.
         let something = scope.files > 0 || amend;
         let ready = site.is_some()
+            && limits.no_commit.is_none()
             && !scope.conflicts
             && something
             && !blank
@@ -842,7 +877,9 @@ impl CommitPanel {
             need > ui.available_width()
         };
         ui.horizontal(|ui| {
-            let why = if scope.conflicts {
+            let why = if let Some(no) = limits.no_commit {
+                no
+            } else if scope.conflicts {
                 "Resolve the conflicts first"
             } else if !something {
                 "Nothing to commit"
@@ -974,11 +1011,13 @@ impl CommitPanel {
         ui.horizontal(|ui| {
             let r = ui
                 .add_enabled(
-                    !scope.unborn && !scope.merging && !writing,
+                    limits.no_commit.is_none() && !scope.unborn && !scope.merging && !writing,
                     egui::Checkbox::new(&mut self.amend, "Amend"),
                 )
                 .on_hover_text("Rewrite the last commit instead of adding a new one")
-                .on_disabled_hover_text(if scope.merging {
+                .on_disabled_hover_text(if let Some(no) = limits.no_commit {
+                    no
+                } else if scope.merging {
                     "Not while merging"
                 } else {
                     "No commit to amend yet"
@@ -1000,6 +1039,7 @@ impl CommitPanel {
             );
         }
         if let (Some(push), Some(site)) = (commit, site)
+            && limits.no_commit.is_none()
             && !(push && limits.no_push.is_some())
         {
             let write = Write::Commit {
@@ -1844,5 +1884,96 @@ mod tests {
             let args = diff_args(base, &["--stat=200"], Some(&most));
             assert!(git::sendable(&target, &dir, &args), "{base:?}");
         }
+        // Quote-heavy names cost four bytes a quote once quoted: as many as
+        // a raw count would take are past the budget, and the most the
+        // budget does take still go.
+        let quotes = |n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("{i}{}", "'".repeat(100))).collect()
+        };
+        let raw_fit = REMOTE_DRAFT_BYTES / 106;
+        assert_eq!(named(&on_box(), Some(&quotes(raw_fit))), None);
+        assert!(!git::sendable(
+            &target,
+            &dir,
+            &diff_args(&["HEAD"], &["--stat=200"], Some(&quotes(raw_fit)))
+        ));
+        let most = (1..raw_fit)
+            .rev()
+            .map(quotes)
+            .find(|q| named(&on_box(), Some(q)).is_some())
+            .unwrap();
+        for base in [&["HEAD"][..], &["--cached"], &[]] {
+            let args = diff_args(base, &["--stat=200"], Some(&most));
+            assert!(git::sendable(&target, &dir, &args), "{base:?}");
+        }
+    }
+
+    /// ssh can fail after the Remote's git ran, so its failure on a write
+    /// says that and asks for a Refresh; a Rollback whose untrack step ran
+    /// says those files left the index. Any other failure reads as before.
+    #[test]
+    fn a_write_failure_says_what_may_have_run() {
+        let rollback = Write::Rollback {
+            untrack: strings(&["fresh.rs"]),
+            restore: strings(&["a.rs"]),
+        };
+        let track = Write::Track(strings(&["a.rs"]));
+        let ssh = || GitError::Ssh("Timeout, server box not responding.".into());
+        let text = step_failure("Cannot add to Git", &track, 0, ssh());
+        assert!(
+            text.starts_with("Cannot add to Git: the connection"),
+            "{text}"
+        );
+        assert!(
+            text.contains("may have run there") && text.contains("Refresh"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Timeout, server box not responding."),
+            "{text}"
+        );
+        let text = step_failure("Rollback failed", &rollback, 1, ssh());
+        assert!(text.contains("may have run there"), "{text}");
+        assert!(text.ends_with("the rest may not be rolled back."), "{text}");
+        let failed = || GitError::Failed("error: nope".into());
+        assert_eq!(
+            step_failure("Rollback failed", &rollback, 0, failed()),
+            "Rollback failed:\nerror: nope"
+        );
+        assert!(
+            step_failure("Rollback failed", &rollback, 1, failed())
+                .ends_with("the rest were not rolled back.")
+        );
+        assert_eq!(
+            step_failure("Commit failed", &track, 0, failed()),
+            failure("Commit failed", failed())
+        );
+    }
+
+    /// A real Rollback whose second step fails: the new file did leave the
+    /// index, and the notice says so.
+    #[test]
+    fn a_half_run_rollback_says_its_first_step_ran() {
+        let repo = repo();
+        let dir = repo.path();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+        git(dir, &["commit", "-m", "base"]);
+        std::fs::write(dir.join("fresh.txt"), "new\n").unwrap();
+        git(dir, &["add", "fresh.txt"]);
+        let report = run(
+            dir,
+            &Write::Rollback {
+                untrack: strings(&["fresh.txt"]),
+                restore: strings(&["never-was.txt"]),
+            },
+        );
+        assert!(report.error, "{report:?}");
+        assert!(report.text.starts_with("Rollback failed:"), "{report:?}");
+        assert!(
+            report.text.ends_with("the rest were not rolled back."),
+            "{report:?}"
+        );
+        assert!(git(dir, &["status", "--porcelain"]).contains("?? fresh.txt"));
     }
 }

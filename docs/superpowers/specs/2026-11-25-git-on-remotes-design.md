@@ -36,8 +36,11 @@ dead.
   write queue, the push dialog, the diff parser) does not know which PC it
   is talking to.
 - **The transport is one `ssh` per git command**, the system `ssh.exe`, with
-  the flags `remote_browse::ssh_args` already uses. No SSH crate, no agent
-  on the Remote, nothing installed there.
+  the flags `remote_browse::ssh_args` already uses plus
+  `ServerAliveInterval=15` and `ServerAliveCountMax=3`, so a silently dead
+  link makes ssh exit on its own instead of holding a write, which is never
+  killed locally, for hours. No SSH crate, no agent on the Remote, nothing
+  installed there.
 - **Foreman holds no credentials and forwards none.** A push from a Remote
   uses whatever git on that Remote is set up with. This PC's credential
   helper never travels.

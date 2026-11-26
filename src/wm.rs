@@ -17422,7 +17422,10 @@ mod tests {
             remote: "gone".into(),
             dir: String::new(),
         };
-        assert_eq!(terminal_site(Some("gone"), None, Some(app), &remotes), Some(gone));
+        assert_eq!(
+            terminal_site(Some("gone"), None, Some(app), &remotes),
+            Some(gone)
+        );
         assert_eq!(
             terminal_site(Some("desk"), None, None, &remotes),
             Some(on_desk(""))
@@ -17471,7 +17474,10 @@ mod tests {
         child.take_workspace_dirty();
         child.changes_views().next().unwrap().unpin();
         child.drain_history_acts();
-        assert!(child.take_workspace_dirty(), "unpinning saves the workspace");
+        assert!(
+            child.take_workspace_dirty(),
+            "unpinning saves the workspace"
+        );
         assert_eq!(changes_site(child), Some(on_desk("/tmp")));
         // A new window opens on it too.
         child.close(changes);

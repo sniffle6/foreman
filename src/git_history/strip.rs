@@ -164,8 +164,10 @@ pub(super) fn show(
     }
     if let Some(note) = &cache.note {
         ui.add_space(pad);
-        let (r, response) =
-            ui.allocate_exact_size(egui::vec2(note.size().x, row.height()), egui::Sense::hover());
+        let (r, response) = ui.allocate_exact_size(
+            egui::vec2(note.size().x, row.height()),
+            egui::Sense::hover(),
+        );
         let at = egui::pos2(r.min.x, r.center().y - note.size().y / 2.0);
         ui.painter().galley(at, note.clone(), th.dim);
         response.on_hover_text(strip.tip);
