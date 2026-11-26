@@ -4,6 +4,7 @@ use super::diff::{self, Block, Diff, Doc, Kind, Notice, Row};
 use super::file_tree::display_path;
 use super::git;
 use eframe::egui;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{
@@ -56,6 +57,34 @@ fn is_object_id(s: &str) -> bool {
 impl DiffTarget {
     pub fn file_name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+    /// What the old (left) and new (right) sides hold, for the pane labels.
+    /// Empty: that side has no file.
+    fn sides(&self) -> (Cow<'_, str>, Cow<'_, str>) {
+        fn short(h: &str) -> &str {
+            h.get(..7).unwrap_or(h)
+        }
+        let b = Cow::Borrowed;
+        match (self.stage, self.status) {
+            (Stage::Commit, _) => {}
+            (Stage::Staged, 'A') => return (b(""), b("Staged · new file")),
+            (Stage::Staged, 'D') => return (b("HEAD"), b("Staged · deleted")),
+            (Stage::Staged, _) => return (b("HEAD"), b("Staged")),
+            (Stage::Unstaged, 'U') => return (b("HEAD"), b("Working copy · conflict")),
+            (Stage::Unstaged, 'D') => return (b("Index"), b("Working copy · deleted")),
+            (Stage::Unstaged, _) => return (b("Index"), b("Working copy")),
+            (Stage::Untracked, _) => return (b(""), b("Working copy · untracked")),
+            (Stage::Local, 'A') => return (b(""), b("Working copy · new file")),
+            (Stage::Local, 'D') => return (b("HEAD"), b("Working copy · deleted")),
+            (Stage::Local, _) => return (b("HEAD"), b("Working copy")),
+        }
+        let new = short(&self.commit);
+        match (self.status, &self.parent) {
+            ('A', _) | (_, None) => (b(""), format!("{new} · new file").into()),
+            ('D', Some(p)) => (b(short(p)), format!("{new} · deleted").into()),
+            (_, Some(p)) if self.merge => (format!("{} · first parent", short(p)).into(), b(new)),
+            (_, Some(p)) => (b(short(p)), b(new)),
+        }
     }
     fn versus(&self) -> String {
         let short = |h: &str| h.get(..7).unwrap_or(h).to_owned();
@@ -599,6 +628,7 @@ impl DiffView {
         let _divider_x = body(
             &mut ui,
             doc,
+            &target.sides(),
             &mut self.nav,
             &mut self.split,
             active,
@@ -616,8 +646,9 @@ impl DiffView {
     }
 }
 
-/// Path, versus label, the Remote it was read on, difference count and
-/// prev/next. Returns a button step.
+/// Path, the Remote it was read on, difference count and prev/next; the
+/// versus label only when no panes are drawn (their labels say it then).
+/// Returns a button step.
 fn header(
     ui: &mut egui::Ui,
     target: &DiffTarget,
@@ -634,7 +665,9 @@ fn header(
             _ => display_path(&target.path),
         };
         ui.label(egui::RichText::new(path).color(th.text).strong());
-        ui.label(egui::RichText::new(target.versus()).color(th.dim));
+        if blocks.is_none() {
+            ui.label(egui::RichText::new(target.versus()).color(th.dim));
+        }
         if !place.is_empty() {
             ui.label(egui::RichText::new(place).color(th.dim))
                 .on_hover_text("Read on this Remote over ssh; it stays here when focus moves");
@@ -669,7 +702,11 @@ fn header(
 /// that is the file-tree legend and is being restyled separately (card zfw4je).
 const REMOVED: egui::Color32 = egui::Color32::from_rgb(224, 118, 113);
 const ADDED: egui::Color32 = egui::Color32::from_rgb(116, 190, 140);
-const MODIFIED: egui::Color32 = egui::Color32::from_rgb(231, 169, 63);
+/// Blue, not amber: beside the red of a removal amber read as the same kind.
+const MODIFIED: egui::Color32 = egui::Color32::from_rgb(92, 156, 245);
+/// How strongly a changed row, and the changed run inside it, take the colour.
+const BAND: f32 = 0.22;
+const HOT: f32 = 0.45;
 
 fn kind_color(kind: Kind) -> egui::Color32 {
     match kind {
@@ -709,6 +746,7 @@ impl Cols {
 fn body(
     ui: &mut egui::Ui,
     doc: &Doc,
+    sides: &(Cow<'_, str>, Cow<'_, str>),
     nav: &mut Nav,
     split: &mut f32,
     active: bool,
@@ -726,7 +764,13 @@ fn body(
         .layout_no_wrap("0".into(), font.clone(), egui::Color32::WHITE)
         .size()
         .x;
-    let area = ui.available_rect_before_wrap();
+    // One row over the panes names what each side holds.
+    let full = ui.available_rect_before_wrap();
+    let labels = egui::Rect::from_min_max(
+        full.min,
+        egui::pos2(full.right(), (full.top() + row_h).min(full.bottom())),
+    );
+    let area = egui::Rect::from_min_max(labels.left_bottom(), full.max);
     let strip =
         egui::Rect::from_min_max(egui::pos2(area.right() - STRIP_W * s, area.top()), area.max);
     let main = egui::Rect::from_min_max(
@@ -747,6 +791,20 @@ fn body(
         gutter_w,
         char_w,
     };
+    for (label, at, w) in [
+        (&sides.0, cols.old_text(), cols.old_w),
+        (&sides.1, cols.new_text(), cols.new_w),
+    ] {
+        let x = main.left() + at;
+        let clip = egui::Rect::from_x_y_ranges(x..=x + w, labels.y_range());
+        ui.painter_at(clip.intersect(ui.clip_rect())).text(
+            egui::pos2(x, labels.center().y),
+            egui::Align2::LEFT_CENTER,
+            label.as_ref(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            th.dim,
+        );
+    }
     // One offset scrolls both sides; the narrower side must reach line ends.
     let side_w = old_w.min(new_w);
     let text_w = (doc.max_cols as f32 + 1.0) * char_w;
@@ -945,6 +1003,9 @@ fn paint_row(
         _ => None,
     };
     let x = |off: f32| r.left() + off;
+    // Missing on both sides of one unchanged line: nothing changed, say nothing.
+    let no_eol = |c: &Option<diff::Cell>| c.as_ref().is_some_and(|c| c.no_eol);
+    let same_no_eol = no_eol(&row.old) && no_eol(&row.new);
     for (cell, num_x, text_x, side_w, old_side) in [
         (&row.old, cols.old_num(), cols.old_text(), cols.old_w, true),
         (&row.new, cols.new_num(), cols.new_text(), cols.new_w, false),
@@ -961,7 +1022,7 @@ fn paint_row(
         };
         let tint = tint_for(old_side);
         if let Some(t) = tint {
-            p.rect_filled(side, 0.0, t.gamma_multiply(0.14));
+            p.rect_filled(side, 0.0, t.gamma_multiply(BAND));
         }
         p.text(
             egui::pos2(x(num_x + cols.num_w - cols.char_w * 0.75), r.center().y),
@@ -979,7 +1040,7 @@ fn paint_row(
             tp.rect_filled(
                 egui::Rect::from_x_y_ranges(col_x(hot.start)..=col_x(hot.end), r.y_range()),
                 0.0,
-                t.gamma_multiply(0.35),
+                t.gamma_multiply(HOT),
             );
         }
         let skip = (hx / cols.char_w) as usize;
@@ -992,7 +1053,7 @@ fn paint_row(
             font.clone(),
             th.text,
         );
-        if cell.no_eol {
+        if cell.no_eol && !same_no_eol {
             tp.text(
                 egui::pos2(col_x(cell.chars) + cols.char_w, r.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -1459,6 +1520,15 @@ mod tests {
         };
         assert_eq!(t.file_name(), "file.rs");
         assert_eq!(t.versus(), "abcdef0 vs 1234567 (first parent)");
+        // The panes are old then new: the parent is on the left.
+        let (old, new) = t.sides();
+        assert_eq!((&*old, &*new), ("1234567 · first parent", "abcdef0"));
+        let local = DiffTarget {
+            stage: Stage::Local,
+            ..t.clone()
+        };
+        let (old, new) = local.sides();
+        assert_eq!((&*old, &*new), ("HEAD", "Working copy"));
         let added = DiffTarget {
             status: 'A',
             parent: None,
@@ -1466,6 +1536,8 @@ mod tests {
             ..t
         };
         assert_eq!(added.versus(), "abcdef0 · new file");
+        let (old, new) = added.sides();
+        assert_eq!((&*old, &*new), ("", "abcdef0 · new file"));
     }
 
     fn synthetic(n: usize, changed: &[usize]) -> diff::Doc {
