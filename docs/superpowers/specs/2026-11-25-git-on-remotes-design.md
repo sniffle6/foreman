@@ -360,6 +360,40 @@ Not run: the foreman binary itself against the Remote, and a real `git
 push` from it. The push is a plain `git::write`, the same script shape
 experiment 3's commit ran; its "stop waiting" wording rests on experiment 2.
 
+## Results, 2026-11-26, checks made while the cards were reviewed
+
+Same Remote and client. Each script was a Python port of the Rust builder,
+asserted against the text that builder's test pins. Writes only in
+throwaway repositories under `/tmp`, since removed.
+
+- The Changes read (`git::probed_script`: a merge probe, then `status`):
+  median 305 ms over five runs, so one connect per refresh. `/bin/sh`
+  there is dash and the frames parsed. Not a repository: exit 128 with
+  git's text. No such directory: exit 1 with the shell's text.
+- ssh's own failures through `ssh.exe` all exit 255 with one line on
+  stderr: a refused port (2 s), a wrong user (0.2 s), an unroutable host
+  (8 s, the connect timeout).
+- `ssh.exe` accepts the keep-alive pair.
+- The untracked-file diff (`git diff --no-index -- /dev/null <path>`):
+  exit 1 with a diff for CRLF text with no final newline, a spaced,
+  dash-led UTF-8 path, a binary file, an empty file and a symlink; exit 1
+  with **no** stdout and `Could not access` on stderr for a missing file.
+  Local git 2.39 on this PC does the same.
+- A `git log` over 40,000 commits, blocked on a full pipe after the first
+  200 KB was read: gone from the Remote within 2 s of the local `ssh` being
+  killed. So History's idle release leaves nothing running there. This is
+  the opposite of experiment 2's push for the expected reason: this git is
+  blocked on a write and the push was silent.
+
+Never run, by anyone: the foreman binary itself against a Remote. Every
+check above drove `ssh.exe` directly. Before the first cut is called done,
+by hand in the app: a Changes refresh, Add to VCS, Rollback, a commit of
+two checked files, Push, Commit and Push, Stop waiting during a push, a
+network pull mid-commit (ssh should give up in about 45 s), a diff of an
+untracked, a modified and a staged-rename file, an untracked file over
+16 MiB, History left idle past 60 s and then scrolled, a pinned Remote
+that was deleted, and a restart with a pinned window.
+
 ## Experiments that gate the build
 
 1. *Passed, see the Results above.* The same three checks through
