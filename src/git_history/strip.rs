@@ -1,8 +1,9 @@
 //! The Site strip along the top of both Git windows: which PC and directory
-//! git runs in (`Local · <dir>` or `<Remote> · <dir>`), drawn like the
-//! launcher's selected where-strip segment, then the pin and Refresh. One
-//! line of fixed height whatever it holds, so a change of Site never moves
-//! what is under it. The directory is cut from the left: its end names it.
+//! git runs in: a chip naming the PC (`Local` quiet, a Remote in the accent
+//! so another PC is never missed), the directory in dim text beside it, then
+//! the pin and Refresh. One line of fixed height whatever it holds, so a
+//! change of Site never moves what is under it. The directory is cut from
+//! the left: its end names it.
 use super::git::Site;
 use super::toolbar::{self, Glyph};
 use eframe::egui;
@@ -12,7 +13,10 @@ use std::borrow::Cow;
 pub(super) const STRIP_H: f32 = 30.0;
 const ROW_H: f32 = 24.0;
 const BUTTON: f32 = 22.0;
-const PAD: f32 = 6.0;
+/// The chip's height, its side padding, and the gap to the directory.
+const CHIP_H: f32 = 18.0;
+const CHIP_PAD: f32 = 8.0;
+const GAP: f32 = 8.0;
 
 /// The label's tooltip on this PC and on a Remote.
 pub(super) const LOCAL_TIP: &str = "Git runs on this PC, in this directory";
@@ -46,8 +50,8 @@ pub(super) struct Strip<'a> {
     /// "Local" or the Remote's name.
     pub name: &'a str,
     pub dir: &'a str,
-    /// The label's tooltip.
-    pub tip: &'a str,
+    /// On a Remote: the chip takes the accent.
+    pub remote: bool,
     /// The pin, and whether it is on; `None`: no pin.
     pub pin: Option<bool>,
     pub pin_hint: &'a str,
@@ -93,14 +97,16 @@ pub(super) fn cut_left(name: &str, dir: &str, fits: impl Fn(&str) -> bool) -> St
 #[derive(Default)]
 pub(super) struct Cache {
     key: Option<Key>,
-    label: Option<std::sync::Arc<egui::Galley>>,
-    /// The label as shown.
+    name: Option<std::sync::Arc<egui::Galley>>,
+    dir: Option<std::sync::Arc<egui::Galley>>,
+    /// The label as shown, as `name · dir`.
     pub(super) shown: String,
 }
 
 struct Key {
     name: String,
     dir: String,
+    remote: bool,
     room: f32,
     font: egui::FontId,
     text: egui::Color32,
@@ -148,11 +154,12 @@ pub(super) fn show(
             toolbar::button(&mut ui, Glyph::Pin, side, true, on, strip.pin_hint).clicked();
     }
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let pad = PAD * scale;
+    let (chip_pad, gap) = (CHIP_PAD * scale, GAP * scale);
     let room = ui.available_width();
     let fresh = cache.key.as_ref().is_some_and(|k| {
         k.name == strip.name
             && k.dir == strip.dir
+            && k.remote == strip.remote
             && k.room == room
             && k.font == font
             && k.text == th.text
@@ -160,44 +167,50 @@ pub(super) fn show(
     });
     if !fresh {
         let painter = ui.painter();
-        let layout = |t: String, color| painter.layout_no_wrap(t, font.clone(), color);
-        let width = |t: &str| layout(t.to_owned(), th.text).size().x + 2.0 * pad;
+        let layout = |t: &str, color| painter.layout_no_wrap(t.to_owned(), font.clone(), color);
+        let name = layout(strip.name, if strip.remote { th.text } else { th.dim });
+        // Every candidate is `name · <dir as shown>`: only the directory
+        // is measured, beside the chip.
+        let lead = strip.name.len() + " · ".len();
+        let beside = name.size().x + 2.0 * chip_pad + gap;
+        let width = |t: &str| beside + layout(&t[lead..], th.dim).size().x;
         let whole = format!("{} · {}", strip.name, strip.dir);
         let shown = if width(&whole) <= room {
             whole
         } else {
             cut_left(strip.name, strip.dir, |t| width(t) <= room)
         };
-        cache.label = Some(layout(shown.clone(), th.text));
+        cache.dir = Some(layout(&shown[lead..], th.dim));
+        cache.name = Some(name);
         cache.shown = shown;
         cache.key = Some(Key {
             name: strip.name.to_owned(),
             dir: strip.dir.to_owned(),
+            remote: strip.remote,
             room,
             font,
             text: th.text,
             dim: th.dim,
         });
     }
-    let width = ui.available_width();
-    let pill = egui::Rect::from_min_max(
-        egui::pos2(row.min.x, row.min.y + 1.0),
-        egui::pos2(row.min.x + width, row.max.y - 1.0),
-    );
-    ui.interact(pill, ui.id().with("site"), egui::Sense::hover())
-        .on_hover_text(strip.tip);
-    let painter = ui.painter_at(pill);
-    let radius = egui::CornerRadius::same(4);
-    painter.rect_filled(pill, radius, th.sel_bg);
-    painter.rect_stroke(
-        pill.shrink(0.5),
-        radius,
-        egui::Stroke::new(1.0, th.border_focus),
-        egui::StrokeKind::Inside,
-    );
-    if let Some(label) = &cache.label {
-        let at = egui::pos2(pill.min.x + pad, pill.center().y - label.size().y / 2.0);
-        painter.galley(at, label.clone(), th.text);
+    let label = egui::Rect::from_min_max(row.min, egui::pos2(row.min.x + room, row.max.y));
+    ui.interact(label, ui.id().with("site"), egui::Sense::hover())
+        .on_hover_text(if strip.remote { REMOTE_TIP } else { LOCAL_TIP });
+    let painter = ui.painter_at(label);
+    if let (Some(name), Some(dir)) = (&cache.name, &cache.dir) {
+        let chip = egui::Rect::from_center_size(
+            egui::pos2(row.min.x + name.size().x / 2.0 + chip_pad, row.center().y),
+            egui::vec2(name.size().x + 2.0 * chip_pad, CHIP_H * scale),
+        );
+        let fill = if strip.remote { th.sel_bg } else { th.tab_bg };
+        painter.rect_filled(
+            chip,
+            egui::CornerRadius::same((CHIP_H * scale / 2.0) as u8),
+            fill,
+        );
+        painter.galley(chip.center() - name.size() / 2.0, name.clone(), th.text);
+        let at = egui::pos2(chip.max.x + gap, row.center().y - dir.size().y / 2.0);
+        painter.galley(at, dir.clone(), th.dim);
     }
     clicked
 }
@@ -231,7 +244,7 @@ mod tests {
         let strip = Strip {
             name: "Local",
             dir: r"H:\claude code\foreman",
-            tip: "",
+            remote: false,
             pin: Some(false),
             pin_hint: "",
             refresh: Some(Refresh::Ready("")),
@@ -247,7 +260,7 @@ mod tests {
                     show(ui, rect, &strip, 1.0, cache);
                 },
             );
-            cache.label.clone().unwrap()
+            cache.dir.clone().unwrap()
         };
         let first = draw(600.0, &mut cache);
         assert!(std::sync::Arc::ptr_eq(&first, &draw(600.0, &mut cache)));

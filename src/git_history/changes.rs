@@ -1237,11 +1237,6 @@ impl ChangesView {
     fn strip(&mut self, ui: &mut egui::Ui, rect: egui::Rect, zoom: crate::view_scale::ViewScale) {
         let (name, dir) = strip::label(self.site.as_ref());
         let on_remote = remote_name(&self.site).is_some();
-        let tip = if on_remote {
-            strip::REMOTE_TIP
-        } else {
-            strip::LOCAL_TIP
-        };
         let refresh_hint = match on_remote {
             true => {
                 "Read the working tree there again (one ssh connection). \
@@ -1259,7 +1254,7 @@ impl ChangesView {
         let bar = Strip {
             name,
             dir: &dir,
-            tip,
+            remote: on_remote,
             pin: Some(self.pinned),
             pin_hint,
             refresh: Some(if reading {

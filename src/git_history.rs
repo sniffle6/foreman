@@ -1378,11 +1378,7 @@ impl HistoryView {
         let bar = strip::Strip {
             name,
             dir: &dir,
-            tip: if on_remote {
-                strip::REMOTE_TIP
-            } else {
-                strip::LOCAL_TIP
-            },
+            remote: on_remote,
             pin: Some(self.pinned),
             pin_hint: if self.pinned {
                 strip::PINNED_HINT
