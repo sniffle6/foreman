@@ -57,11 +57,18 @@ impl Exit {
     /// Wait for the watchdog's verdict. Callers must have drained or dropped
     /// stdout first, or set a timeout: a child blocked on a full pipe never exits.
     pub(super) fn finish(self) -> Result<(), GitError> {
+        self.finish_differ(false)
+    }
+    /// [`finish`](Self::finish), with exit 1 a success when `differ`.
+    fn finish_differ(self, differ: bool) -> Result<(), GitError> {
         let status = self
             .status
             .recv()
             .map_err(|_| GitError::Io("Git watchdog stopped".into()))??;
         let stderr = self.stderr.join().unwrap_or_default();
+        if differ && status.code() == Some(1) {
+            return Ok(());
+        }
         verdict(status.code(), status.success(), self.ssh, &stderr)
     }
 }
@@ -437,9 +444,33 @@ pub(super) fn output(
     collect(spawn(site, args, cancel, Some(timeout))?, cap)
 }
 
-fn collect((stdout, exit): (ChildStdout, Exit), cap: usize) -> Result<Vec<u8>, GitError> {
+/// [`output`] for `diff --no-index`, which exits 1 whenever the two sides
+/// differ: exit 1 with output is the answer. Exit 1 with none is a failure
+/// with its stderr, as any read's (git's "Could not access", or the Remote
+/// script's `cd`).
+pub(super) fn output_differ(
+    site: &Site,
+    args: &[&str],
+    cancel: &Arc<AtomicBool>,
+    cap: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, GitError> {
+    collect_as(spawn(site, args, cancel, Some(timeout))?, cap, true)
+}
+
+fn collect(child: (ChildStdout, Exit), cap: usize) -> Result<Vec<u8>, GitError> {
+    collect_as(child, cap, false)
+}
+
+/// All of stdout, then the verdict; `differ` as [`output_differ`].
+fn collect_as(
+    (stdout, exit): (ChildStdout, Exit),
+    cap: usize,
+    differ: bool,
+) -> Result<Vec<u8>, GitError> {
     let drained = drain(stdout, cap);
-    exit.finish()?;
+    let differ = differ && drained.as_ref().is_ok_and(|(b, _)| !b.is_empty());
+    exit.finish_differ(differ)?;
     let (bytes, overflow) = drained.map_err(|e| GitError::Io(e.to_string()))?;
     if overflow {
         return Err(GitError::TooLarge);

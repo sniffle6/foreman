@@ -611,7 +611,9 @@ fn pill_text(n: usize) -> String {
 /// Intents from the Git History or Git Changes window that change sibling
 /// windows; drained by `WindowManager::drain_history_acts` after the draw pass.
 pub enum HistoryAct {
-    OpenDiff(DiffTarget),
+    /// Show this change in the Diff window, read at this Site (the opening
+    /// window's, which the Diff window keeps); `None`: no directory.
+    OpenDiff(DiffTarget, Option<Site>),
     /// Git Changes was pinned or unpinned: save the workspace, and give an
     /// unpinned window the last focused terminal's Site.
     PinToggled,
@@ -1397,7 +1399,8 @@ impl HistoryView {
             active,
         );
         if let Some(target) = self.details.take_open() {
-            self.acts.push(HistoryAct::OpenDiff(target));
+            let site = self.cwd.clone().map(Site::Local);
+            self.acts.push(HistoryAct::OpenDiff(target, site));
         }
     }
 }

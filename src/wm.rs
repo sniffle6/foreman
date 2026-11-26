@@ -1122,6 +1122,15 @@ impl WindowManager {
                             old_path: t.old_path.clone(),
                             path: t.path.clone(),
                             merge: t.merge,
+                            on: match view.site() {
+                                Some(crate::git_history::Site::Remote { remote, dir }) => {
+                                    Some(crate::workspace::PinSnap::Remote {
+                                        remote: remote.clone(),
+                                        dir: dir.clone(),
+                                    })
+                                }
+                                _ => None,
+                            },
                         }
                     }
                     Content::Image(view) => ContentSnap::Image {
@@ -1432,17 +1441,30 @@ impl WindowManager {
                         old_path,
                         path,
                         merge,
+                        on,
                     } => {
-                        let mut view = crate::git_history::DiffView::new(self.cwd.clone());
-                        view.retarget(crate::git_history::DiffTarget {
-                            stage: *stage,
-                            commit: commit.clone(),
-                            parent: parent.clone(),
-                            status: *status,
-                            old_path: old_path.clone(),
-                            path: path.clone(),
-                            merge: *merge,
-                        });
+                        let site = match on {
+                            Some(crate::workspace::PinSnap::Remote { remote, dir }) => {
+                                Some(crate::git_history::Site::Remote {
+                                    remote: remote.clone(),
+                                    dir: dir.clone(),
+                                })
+                            }
+                            _ => self.cwd.clone().map(crate::git_history::Site::Local),
+                        };
+                        let mut view = crate::git_history::DiffView::new();
+                        view.retarget(
+                            site,
+                            crate::git_history::DiffTarget {
+                                stage: *stage,
+                                commit: commit.clone(),
+                                parent: parent.clone(),
+                                status: *status,
+                                old_path: old_path.clone(),
+                                path: path.clone(),
+                                merge: *merge,
+                            },
+                        );
                         Content::GitDiff(view)
                     }
                     ContentSnap::GitHistory => {
@@ -4149,8 +4171,13 @@ impl WindowManager {
         self.mark_workspace_dirty();
     }
 
-    /// Open or surface the project's singleton Diff window, pointed at `target`.
-    fn open_git_diff_window(&mut self, target: crate::git_history::DiffTarget) {
+    /// Open or surface the project's singleton Diff window, pointed at `target`
+    /// read at `site`, which it keeps until the next open.
+    fn open_git_diff_window(
+        &mut self,
+        target: crate::git_history::DiffTarget,
+        site: Option<crate::git_history::Site>,
+    ) {
         let title = format!("Diff: {}", target.file_name());
         let found = self.windows.iter().find_map(|w| {
             w.tabs
@@ -4163,7 +4190,7 @@ impl WindowManager {
                 let t = &mut w.tabs[tab];
                 t.title = title;
                 if let Content::GitDiff(view) = &mut t.content {
-                    view.retarget(target);
+                    view.retarget(site, target);
                 }
             }
             self.surface_target(crate::panel::TargetPath {
@@ -4176,8 +4203,8 @@ impl WindowManager {
             return;
         }
         let (id, rect) = self.next_slot(egui::vec2(1100.0, 640.0));
-        let mut view = crate::git_history::DiffView::new(self.cwd.clone());
-        view.retarget(target);
+        let mut view = crate::git_history::DiffView::new();
+        view.retarget(site, target);
         self.push_win(id, Tab::fixed(title, Content::GitDiff(view)), rect);
         self.mark_workspace_dirty();
     }
@@ -4197,8 +4224,8 @@ impl WindowManager {
         }
         for act in acts {
             match act {
-                crate::git_history::HistoryAct::OpenDiff(target) => {
-                    self.open_git_diff_window(target)
+                crate::git_history::HistoryAct::OpenDiff(target, site) => {
+                    self.open_git_diff_window(target, site)
                 }
                 crate::git_history::HistoryAct::PinToggled => {
                     self.mark_workspace_dirty();
@@ -17321,19 +17348,22 @@ mod tests {
             path: path.into(),
             merge: false,
         };
+        let local = crate::git_history::Site::Local(tmp.path().to_path_buf());
         // The details click reaches the manager through HistoryView.acts.
         child.open_git_history_window();
         for w in &mut child.windows {
             for t in &mut w.tabs {
                 if let Content::GitHistory(v) = &mut t.content {
-                    v.acts.push(crate::git_history::HistoryAct::OpenDiff(target(
-                        "src/one.rs",
-                    )));
+                    v.acts.push(crate::git_history::HistoryAct::OpenDiff(
+                        target("src/one.rs"),
+                        Some(local.clone()),
+                    ));
                 }
             }
         }
         child.drain_history_acts();
-        child.open_git_diff_window(target("src/two.rs"));
+        // Retargeted to a Remote: the singleton moves there, and saves it.
+        child.open_git_diff_window(target("src/two.rs"), Some(on_desk("~/my app")));
         let diffs: Vec<_> = child
             .windows
             .iter()
@@ -17346,9 +17376,14 @@ mod tests {
             unreachable!()
         };
         assert_eq!(v.target().unwrap().path, "src/two.rs");
+        assert_eq!(v.site(), Some(&on_desk("~/my app")));
 
         let json = serde_json::to_string(&m.capture_workspace()).unwrap();
         assert!(json.contains("GitDiff") && json.contains("src/two.rs"));
+        assert!(
+            json.contains(r#""on":{"on":"Remote","remote":"desk","dir":"~/my app"}"#),
+            "{json}"
+        );
         let mut back = WindowManager::new().as_desktop();
         back.apply_workspace(&serde_json::from_str(&json).unwrap(), &ctx);
         let Content::Project(child) =
@@ -17361,11 +17396,14 @@ mod tests {
             .iter()
             .flat_map(|w| &w.tabs)
             .find_map(|t| match &t.content {
-                Content::GitDiff(v) => v.target().cloned(),
+                Content::GitDiff(v) => Some((v.target().cloned(), v.site().cloned())),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(restored, target("src/two.rs"));
+        assert_eq!(
+            restored,
+            (Some(target("src/two.rs")), Some(on_desk("~/my app")))
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -17483,6 +17521,74 @@ mod tests {
         child.close(changes);
         child.open_git_changes_window();
         assert_eq!(changes_site(child), Some(on_desk("/tmp")));
+    }
+
+    /// The Diff window opened from Git Changes on a Remote carries that Site
+    /// and keeps it when terminal focus moves, while Changes beside it
+    /// follows the focus.
+    #[test]
+    fn the_diff_window_keeps_its_site_when_focus_moves() {
+        let ctx = egui::Context::default();
+        seed_desk_remote(&ctx);
+        let mut wm = WindowManager::new();
+        let (pid, remote_tid) = project_focused_on_desk(&mut wm, &ctx);
+        let child = wm.project_child_mut(pid).unwrap();
+        let local_tid = child.add_terminal(Shell::Cmd, &ctx).expect("cmd spawns");
+        child.open_git_changes_window();
+        child.focus(remote_tid);
+        child.follow_terminal_site(&ctx);
+        assert_eq!(changes_site(child), Some(on_desk("/tmp")));
+        let target = crate::git_history::DiffTarget {
+            stage: crate::git_history::Stage::Local,
+            commit: String::new(),
+            parent: None,
+            status: 'M',
+            old_path: None,
+            path: "src/a.rs".into(),
+            merge: false,
+        };
+        // What Show Diff records: the file and the Changes window's Site.
+        let view = child.changes_views().next().unwrap();
+        let site = view.site().cloned();
+        view.acts.push(crate::git_history::HistoryAct::OpenDiff(
+            target.clone(),
+            site,
+        ));
+        child.drain_history_acts();
+        let diff_site = |child: &WindowManager| {
+            child
+                .windows
+                .iter()
+                .flat_map(|w| &w.tabs)
+                .find_map(|t| match &t.content {
+                    Content::GitDiff(v) => Some(v.site().cloned()),
+                    _ => None,
+                })
+                .expect("a Diff window")
+        };
+        assert_eq!(diff_site(child), Some(on_desk("/tmp")));
+        child.focus(local_tid);
+        child.follow_terminal_site(&ctx);
+        let local = crate::git_history::Site::Local(PathBuf::from(r"H:\src\app"));
+        assert_eq!(changes_site(child), Some(local.clone()), "Changes follows");
+        assert_eq!(
+            diff_site(child),
+            Some(on_desk("/tmp")),
+            "the Diff window does not"
+        );
+        // Focus back on the Remote and away again: still where it opened.
+        child.focus(remote_tid);
+        child.follow_terminal_site(&ctx);
+        child.focus(local_tid);
+        child.follow_terminal_site(&ctx);
+        assert_eq!(diff_site(child), Some(on_desk("/tmp")));
+        // The next open from Local moves it, because it was opened there.
+        let view = child.changes_views().next().unwrap();
+        let site = view.site().cloned();
+        view.acts
+            .push(crate::git_history::HistoryAct::OpenDiff(target, site));
+        child.drain_history_acts();
+        assert_eq!(diff_site(child), Some(local));
     }
 
     /// A Remote Session going from working to idle asks Git Changes on that
@@ -17612,8 +17718,10 @@ mod tests {
         for w in &mut child.windows {
             for t in &mut w.tabs {
                 if let Content::GitChanges(v) = &mut t.content {
-                    v.acts
-                        .push(crate::git_history::HistoryAct::OpenDiff(target.clone()));
+                    v.acts.push(crate::git_history::HistoryAct::OpenDiff(
+                        target.clone(),
+                        None,
+                    ));
                 }
             }
         }
@@ -17635,11 +17743,13 @@ mod tests {
             .iter()
             .flat_map(|w| &w.tabs)
             .find_map(|t| match &t.content {
-                Content::GitDiff(v) => v.target().cloned(),
+                Content::GitDiff(v) => Some((v.target().cloned(), v.site().cloned())),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(restored, target);
+        // A Local diff saves no Site and restores at the Project's directory.
+        let local = crate::git_history::Site::Local(tmp.path().to_path_buf());
+        assert_eq!(restored, (Some(target), Some(local)));
         // Files written before stages existed restore as commit diffs.
         let old: crate::workspace::ContentSnap = serde_json::from_str(
             r#"{"kind":"GitDiff","commit":"c","parent":null,"status":"M","old_path":null,"path":"p"}"#,

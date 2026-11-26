@@ -5,7 +5,7 @@ use super::file_tree::display_path;
 use super::git;
 use eframe::egui;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -163,15 +163,17 @@ impl DiffTarget {
     }
 }
 
-/// Worker-only: run the diff read and parse it.
+/// Worker-only: run the diff read at `site` and parse it. One git command,
+/// so one ssh on a Remote, except a blob pair: its ids then its diff go over
+/// one [`git::Reads`] link.
 pub(super) fn load(
-    cwd: &Path,
+    site: &git::Site,
     target: &DiffTarget,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Diff, String> {
     // A new file has no HEAD side (and before the first commit, no HEAD).
     if target.stage == Stage::Untracked || (target.stage == Stage::Local && target.status == 'A') {
-        return untracked(cwd, &target.path);
+        return untracked(site, &target.path, cancel);
     }
     let mut args = target.args()?;
     let blob_pair = match target.stage {
@@ -179,26 +181,45 @@ pub(super) fn load(
         Stage::Staged => matches!(target.status, 'T' | 'R' | 'C'),
         _ => false,
     };
-    if blob_pair {
+    let read = if blob_pair {
         // git 2.39 still splits a `rev:path` pair whose modes differ into a
         // delete plus an add. Bare blob ids carry no mode: one content hunk.
         let specs = args.split_off(args.len() - 2);
-        args.extend(blob_ids(cwd, &specs, cancel)?);
-    }
-    match run(cwd, &args, cancel, 16 << 20) {
+        let mut reads = git::Reads::new(site, cancel, READ_TIMEOUT);
+        args.extend(blob_ids(&mut reads, &specs)?);
+        reads.last(&strs(&args), DIFF_CAP)
+    } else {
+        git::output(site, &strs(&args), cancel, DIFF_CAP, READ_TIMEOUT)
+    };
+    match read {
         Ok(bytes) => diff::parse(&bytes),
         Err(git::GitError::TooLarge) => Ok(Diff::Notice(Notice::TooLarge)),
         Err(e) => Err(message(e)),
     }
 }
+const DIFF_CAP: usize = 16 << 20;
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// An untracked file as an all-added diff, read straight from disk: `git diff
-/// --no-index` exits 1 on any difference, which the helper reports as failure.
-fn untracked(cwd: &Path, path: &str) -> Result<Diff, String> {
+fn strs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// A file Git does not have yet, as an all-added diff. On this PC it is read
+/// straight from disk. A Remote's disk is not this PC's: there it is one
+/// `git diff --no-index` against `/dev/null`.
+fn untracked(site: &git::Site, path: &str, cancel: &Arc<AtomicBool>) -> Result<Diff, String> {
     if path.ends_with('/') {
         // `status` lists a nested repository as its directory.
         return Ok(Diff::Notice(Notice::Submodule));
     }
+    match site {
+        git::Site::Local(cwd) => from_disk(cwd, path),
+        git::Site::Remote { .. } => through_git(site, path, cancel),
+    }
+}
+
+/// The file on this PC's disk, no git spawn.
+fn from_disk(cwd: &Path, path: &str) -> Result<Diff, String> {
     let relative = Path::new(path);
     if relative.is_absolute()
         || relative
@@ -215,6 +236,34 @@ fn untracked(cwd: &Path, path: &str) -> Result<Diff, String> {
     diff::parse(&as_added(&std::fs::read(&full).map_err(unreadable)?))
 }
 const UNTRACKED_CAP: u64 = 16 << 20;
+
+/// `path` (as `status` printed it, `/`-separated, relative to the Site's
+/// directory) as git's own new-file diff. Git, not `cat`: the seam runs git
+/// and nothing else, and git already decides binary the way `as_added` does.
+/// `path` is checked by its `/` parts, never by this PC's path rules.
+fn through_git(site: &git::Site, path: &str, cancel: &Arc<AtomicBool>) -> Result<Diff, String> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err("Invalid path".into());
+    }
+    let args = [
+        "diff",
+        "--no-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--",
+        "/dev/null",
+        path,
+    ];
+    match git::output_differ(site, &args, cancel, DIFF_CAP, READ_TIMEOUT) {
+        Ok(bytes) => diff::parse(&bytes),
+        Err(git::GitError::TooLarge) => Ok(Diff::Notice(Notice::TooLarge)),
+        Err(e) => Err(message(e)),
+    }
+}
 
 /// Unified-diff text adding `bytes` as a whole new file. Binary uses Git's
 /// heuristic: a NUL in the first 8000 bytes.
@@ -241,22 +290,6 @@ fn as_added(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn run(
-    cwd: &Path,
-    args: &[String],
-    cancel: &Arc<AtomicBool>,
-    cap: usize,
-) -> Result<Vec<u8>, git::GitError> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    git::output(
-        &git::Site::Local(cwd.into()),
-        &args,
-        cancel,
-        cap,
-        Duration::from_secs(30),
-    )
-}
-
 fn message(e: git::GitError) -> String {
     match e {
         git::GitError::Failed(stderr) if stderr.is_empty() => "Git could not read this diff".into(),
@@ -264,12 +297,13 @@ fn message(e: git::GitError) -> String {
     }
 }
 
-/// Resolve `rev:path` specs to their object ids.
-fn blob_ids(cwd: &Path, specs: &[String], cancel: &Arc<AtomicBool>) -> Result<Vec<String>, String> {
-    let mut args = vec!["rev-parse".to_owned()];
-    args.extend_from_slice(specs);
-    let bytes = run(cwd, &args, cancel, 4096).map_err(message)?;
-    let ids: Vec<String> = String::from_utf8_lossy(&bytes)
+/// Resolve `rev:path` specs to their object ids, the first read of `reads`.
+fn blob_ids(reads: &mut git::Reads, specs: &[String]) -> Result<Vec<String>, String> {
+    let mut args = vec!["rev-parse"];
+    args.extend(specs.iter().map(String::as_str));
+    let answer = reads.ask(&args).map_err(message)?;
+    let ids: Vec<String> = answer
+        .unwrap_or_default()
         .lines()
         .map(str::to_owned)
         .collect();
@@ -312,7 +346,13 @@ struct Nav {
 }
 
 pub struct DiffView {
-    cwd: Option<PathBuf>,
+    /// Where the target is read: the Site of the window that opened it, kept
+    /// until the next open. It never follows terminal focus. `None`: a
+    /// Project with no directory.
+    site: Option<git::Site>,
+    /// `<Remote> · <dir>` for a Remote Site, empty on Local; built once per
+    /// retarget, not per frame.
+    place: String,
     target: Option<DiffTarget>,
     request: Option<Request>,
     result: Option<Result<Diff, String>>,
@@ -385,9 +425,10 @@ fn visible_cell(cell: &diff::Cell, skip: usize, take: usize) -> Range<usize> {
 }
 
 impl DiffView {
-    pub fn new(cwd: Option<PathBuf>) -> Self {
+    pub fn new() -> Self {
         Self {
-            cwd,
+            site: None,
+            place: String::new(),
             target: None,
             request: None,
             result: None,
@@ -403,16 +444,27 @@ impl DiffView {
     pub fn target(&self) -> Option<&DiffTarget> {
         self.target.as_ref()
     }
-    /// Show `target`. The load starts lazily on the next `show`, so restore can
-    /// call this without an egui context.
-    pub fn retarget(&mut self, target: DiffTarget) {
+    pub(crate) fn site(&self) -> Option<&git::Site> {
+        self.site.as_ref()
+    }
+    /// Show `target`, read at `site` (the opening window's). The load starts
+    /// lazily on the next `show`, so restore can call this without an egui
+    /// context.
+    pub fn retarget(&mut self, site: Option<git::Site>, target: DiffTarget) {
         // The working tree moves under a fixed target: clicking it again re-reads.
         let failed = matches!(self.result, Some(Err(_)));
-        let same = self.target.as_ref() == Some(&target) && target.stage == Stage::Commit;
+        let same = self.target.as_ref() == Some(&target)
+            && self.site == site
+            && target.stage == Stage::Commit;
         if same && !failed {
             return;
         }
         self.clear();
+        self.place = match &site {
+            Some(git::Site::Remote { remote, dir }) => format!("{remote} · {dir}"),
+            _ => String::new(),
+        };
+        self.site = site;
         self.target = Some(target);
         self.nav = Nav {
             generation: self.nav.generation + 1,
@@ -442,9 +494,20 @@ impl DiffView {
         }
         let Some(target) = &self.target else { return };
         let Some(request) = &self.request else {
-            let Some(cwd) = self.cwd.clone() else {
-                self.result = Some(Err("This project has no directory".into()));
-                return;
+            let site = match &self.site {
+                None => Err("This project has no directory".to_owned()),
+                // `cd ''` would be the Remote's home: another repository.
+                Some(git::Site::Remote { remote, dir }) if dir.is_empty() => Err(format!(
+                    "No directory on Remote {remote} for this Project (Settings > Remotes)"
+                )),
+                Some(site) => Ok(site.clone()),
+            };
+            let site = match site {
+                Ok(site) => site,
+                Err(e) => {
+                    self.result = Some(Err(e));
+                    return;
+                }
             };
             let (tx, receiver) = mpsc::sync_channel(1);
             let cancel = Arc::new(AtomicBool::new(false));
@@ -452,7 +515,7 @@ impl DiffView {
             let target = target.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let result = load(&cwd, &target, &stop);
+                let result = load(&site, &target, &stop);
                 if !stop.load(Ordering::Relaxed) {
                     let _ = tx.send(result);
                     ctx.request_repaint();
@@ -492,7 +555,7 @@ impl DiffView {
         };
         let doc = match &self.result {
             None => {
-                header(&mut ui, target, None, &th);
+                header(&mut ui, target, &self.place, None, &th);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Loading diff…");
@@ -500,18 +563,18 @@ impl DiffView {
                 return;
             }
             Some(Err(error)) => {
-                header(&mut ui, target, None, &th);
+                header(&mut ui, target, &self.place, None, &th);
                 ui.colored_label(th.dim, error.as_str());
                 return;
             }
             Some(Ok(Diff::Notice(notice))) => {
-                header(&mut ui, target, None, &th);
+                header(&mut ui, target, &self.place, None, &th);
                 ui.colored_label(th.dim, notice.text());
                 return;
             }
             Some(Ok(Diff::Doc(doc))) => doc,
         };
-        let step = header(&mut ui, target, Some(doc.blocks.len()), &th);
+        let step = header(&mut ui, target, &self.place, Some(doc.blocks.len()), &th);
         #[cfg(test)]
         let drawn = &mut self.drawn;
         #[cfg(not(test))]
@@ -536,10 +599,12 @@ impl DiffView {
     }
 }
 
-/// Path, versus label, difference count and prev/next. Returns a button step.
+/// Path, versus label, the Remote it was read on, difference count and
+/// prev/next. Returns a button step.
 fn header(
     ui: &mut egui::Ui,
     target: &DiffTarget,
+    place: &str,
     blocks: Option<usize>,
     th: &crate::theme::Theme,
 ) -> Option<bool> {
@@ -553,6 +618,10 @@ fn header(
         };
         ui.label(egui::RichText::new(path).color(th.text).strong());
         ui.label(egui::RichText::new(target.versus()).color(th.dim));
+        if !place.is_empty() {
+            ui.label(egui::RichText::new(place).color(th.dim))
+                .on_hover_text("Read on this Remote over ssh; it stays here when focus moves");
+        }
         if let Some(n) = blocks {
             let count = if n == 1 {
                 "1 difference".to_owned()
@@ -928,6 +997,7 @@ fn paint_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use crate::git_history::tests::git;
 
     fn repo() -> tempfile::TempDir {
@@ -948,6 +1018,10 @@ mod tests {
     }
     fn flag() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
+    }
+    /// `super::load` on this PC.
+    fn load(dir: &Path, t: &DiffTarget, cancel: &Arc<AtomicBool>) -> Result<Diff, String> {
+        super::load(&git::Site::Local(dir.into()), t, cancel)
     }
     fn target(dir: &Path, status: char, old: Option<&str>, path: &str) -> DiffTarget {
         DiffTarget {
@@ -1204,6 +1278,101 @@ mod tests {
         assert_eq!(git(dir, &["status", "--porcelain=v1"]), before);
     }
 
+    /// A Remote's new file is read by git (`diff --no-index`), not by this
+    /// PC's disk. Run here against this PC, that read gives exactly what the
+    /// disk read gives, and fails with git's own text where the file is not
+    /// there. A path that climbs out of the directory is refused by its `/`
+    /// parts before anything runs.
+    #[test]
+    fn a_new_file_read_through_git_matches_the_disk_read() {
+        let repo = repo();
+        let dir = repo.path();
+        std::fs::write(dir.join("u.txt"), "hello\r\nworld").unwrap();
+        std::fs::write(dir.join("lf.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), b"a\0b").unwrap();
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        std::fs::create_dir(dir.join("sub dir")).unwrap();
+        std::fs::write(dir.join("sub dir").join("-x é.txt"), "x\n").unwrap();
+        let here = git::Site::Local(dir.into());
+        for path in [
+            "u.txt",
+            "lf.txt",
+            "bin.dat",
+            "empty.txt",
+            "sub dir/-x é.txt",
+        ] {
+            let disk = from_disk(dir, path);
+            assert!(disk.is_ok(), "{path}: {disk:?}");
+            assert_eq!(through_git(&here, path, &flag()), disk, "{path}");
+        }
+        let missing = through_git(&here, "missing.txt", &flag()).unwrap_err();
+        assert!(missing.contains("missing.txt"), "{missing}");
+        for path in ["../outside.txt", "/etc/passwd", "a//b", "./a", "a/..", ""] {
+            assert_eq!(
+                through_git(&here, path, &flag()),
+                Err("Invalid path".into()),
+                "{path:?}"
+            );
+        }
+    }
+
+    /// On a Remote every kind of read goes through the seam, which under
+    /// test refuses the network: the seam's own error is what the window
+    /// shows, never a read of this PC's disk or git. A Remote with no
+    /// directory says so and runs nothing (`cd ''` would be its home).
+    #[test]
+    fn a_remote_diff_reads_only_through_the_seam_and_shows_its_error() {
+        let remote = git::Site::Remote {
+            remote: "box".into(),
+            dir: "~/app".into(),
+        };
+        let refused = Err(crate::remote_probe::UNDER_TEST.to_owned());
+        let blob_pair = DiffTarget {
+            stage: Stage::Commit,
+            commit: "a".repeat(40),
+            parent: Some("b".repeat(40)),
+            status: 'T',
+            old_path: None,
+            path: "t".into(),
+            merge: false,
+        };
+        for t in [
+            worktree(Stage::Untracked, '?', None, "u.txt"),
+            worktree(Stage::Local, 'A', None, "u.txt"),
+            worktree(Stage::Local, 'M', None, "u.txt"),
+            worktree(Stage::Staged, 'R', Some("old.txt"), "new.txt"),
+            blob_pair.clone(),
+        ] {
+            assert_eq!(super::load(&remote, &t, &flag()), refused, "{t:?}");
+        }
+        let ctx = egui::Context::default();
+        let mut view = DiffView::new();
+        view.retarget(Some(remote.clone()), blob_pair.clone());
+        assert_eq!(view.place, "box · ~/app");
+        let start = std::time::Instant::now();
+        while view.result.is_none() && start.elapsed() < Duration::from_secs(10) {
+            run(&ctx, &mut view, vec![]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(view.result, Some(refused));
+        // The same commit at another Site is another read.
+        let local = git::Site::Local(PathBuf::from("here"));
+        view.retarget(Some(local.clone()), blob_pair.clone());
+        assert!(view.result.is_none(), "a new Site must re-read");
+        assert_eq!((view.site(), view.place.as_str()), (Some(&local), ""));
+        let nowhere = git::Site::Remote {
+            remote: "box".into(),
+            dir: String::new(),
+        };
+        view.retarget(Some(nowhere), blob_pair);
+        run(&ctx, &mut view, vec![]);
+        assert!(view.request.is_none(), "nothing starts without a directory");
+        let Some(Err(e)) = &view.result else {
+            panic!("{:?}", view.result)
+        };
+        assert!(e.contains("No directory on Remote box"), "{e}");
+    }
+
     #[test]
     fn working_tree_targets_label_and_reread_on_retarget() {
         let conflict = worktree(Stage::Unstaged, 'U', None, "c.txt");
@@ -1221,11 +1390,11 @@ mod tests {
             worktree(Stage::Untracked, '?', None, "f").versus(),
             "Untracked · new file"
         );
-        let mut view = DiffView::new(Some(PathBuf::new()));
+        let mut view = DiffView::new();
         let target = worktree(Stage::Unstaged, 'M', None, "f");
-        view.retarget(target.clone());
+        view.retarget(None, target.clone());
         view.result = Some(Ok(Diff::Notice(Notice::Unchanged)));
-        view.retarget(target);
+        view.retarget(None, target);
         assert!(
             view.result.is_none(),
             "same working-tree target must re-read"
@@ -1291,7 +1460,7 @@ mod tests {
         }
     }
     fn loaded(doc: diff::Doc) -> DiffView {
-        let mut view = DiffView::new(None);
+        let mut view = DiffView::new();
         view.target = Some(DiffTarget {
             stage: Stage::Commit,
             commit: "a".repeat(40),
@@ -1460,7 +1629,7 @@ mod tests {
         // Switching files keeps the split; navigation still lands.
         let mut next = view.target.clone().unwrap();
         next.path = "g".into();
-        view.retarget(next);
+        view.retarget(None, next);
         view.result = Some(Ok(Diff::Doc(synthetic(5000, &[3000]))));
         run(&ctx, &mut view, vec![]);
         run(&ctx, &mut view, vec![]);
@@ -1536,7 +1705,7 @@ mod tests {
 
     #[test]
     fn retarget_cancels_the_previous_request() {
-        let mut view = DiffView::new(Some(PathBuf::new()));
+        let mut view = DiffView::new();
         let (_tx, receiver) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         view.target = Some(DiffTarget {
@@ -1554,15 +1723,15 @@ mod tests {
         });
         let mut next = view.target.clone().unwrap();
         next.path = "new".into();
-        view.retarget(next.clone());
+        view.retarget(None, next.clone());
         assert!(cancel.load(Ordering::Relaxed));
         assert!(view.request.is_none() && view.result.is_none());
         assert_eq!(view.target(), Some(&next));
         // Same target again is a no-op (no restart) unless the last load failed.
-        view.retarget(next.clone());
+        view.retarget(None, next.clone());
         assert_eq!(view.nav.generation, 1);
         view.result = Some(Err("boom".into()));
-        view.retarget(next);
+        view.retarget(None, next);
         assert!(view.result.is_none());
         assert_eq!(view.nav.generation, 2);
     }

@@ -327,8 +327,8 @@ const REVEAL_LOCAL: &str = "Explorer shows this PC's files: not on a Remote";
 
 /// The tree's context menu for the selected `files`. Every item is always
 /// listed; each is enabled only if it applies to something selected. On a
-/// `remote` the items that need this PC's files (or, for now, the Diff
-/// window) are off and say why; the git writes run there.
+/// `remote` the items that need this PC's files are off and say why; the
+/// git writes and the Diff window run there.
 fn menu(
     targets: &[DiffTarget],
     files: &[usize],
@@ -343,12 +343,7 @@ fn menu(
         why: (remote && !there.is_empty()).then_some(there),
     };
     vec![
-        item(
-            Action::ShowDiff,
-            "Show Diff",
-            files.len() == 1,
-            "The Diff window reads this PC only, for now",
-        ),
+        item(Action::ShowDiff, "Show Diff", files.len() == 1, ""),
         item(Action::Add, "Add to VCS", !busy && any(unversioned), ""),
         item(Action::Resolve, "Mark Resolved", !busy && any(conflict), ""),
         item(Action::Rollback, "Rollback…", !busy && any(changed), ""),
@@ -999,7 +994,10 @@ impl ChangesView {
         match action {
             Action::ShowDiff => {
                 if let [file] = files {
-                    self.acts.push(HistoryAct::OpenDiff(targets[*file].clone()));
+                    // The Diff window keeps this Site; it never follows.
+                    let site = self.site.clone();
+                    self.acts
+                        .push(HistoryAct::OpenDiff(targets[*file].clone(), site));
                 }
             }
             Action::CopyPath => {
@@ -1196,8 +1194,6 @@ impl ChangesView {
             self.refresh(ui.ctx(), false);
         }
         match event {
-            // The Diff window reads this PC only, for now.
-            Some(TreeEvent::Open(_)) if on_remote => {}
             Some(TreeEvent::Open(file)) => self.act(ui.ctx(), Action::ShowDiff, &[file]),
             Some(TreeEvent::Act { action, files }) => self.act(ui.ctx(), action, &files),
             Some(TreeEvent::Check { files, on }) => {
@@ -1618,18 +1614,16 @@ mod tests {
         );
         assert_eq!(enabled(&[0, 2, 3], true), [f, f, f, f, f, f, true, f]);
         assert_eq!(enabled(&[], f), [f; 8]);
-        // On a Remote the git writes follow the selection as here; Show
-        // Diff, Delete, Add to .gitignore and Show in Explorer keep their
+        // On a Remote the git writes and Show Diff follow the selection as
+        // here; Delete, Add to .gitignore and Show in Explorer keep their
         // place, are off, and say why.
         for files in [&[2][..], &[3], &[0], &[0, 2, 3]] {
             let items = menu(&targets, files, false, true);
             let here = menu(&targets, files, false, false);
             for (m, h) in items.iter().zip(&here) {
                 assert_eq!(m.action, h.action);
-                let local_only = matches!(
-                    m.action,
-                    Action::ShowDiff | Action::Delete | Action::Ignore | Action::Reveal
-                );
+                let local_only =
+                    matches!(m.action, Action::Delete | Action::Ignore | Action::Reveal);
                 assert_eq!(m.why.is_some(), local_only, "{}", m.label);
                 assert_eq!(m.enabled, h.enabled && !local_only, "{} {files:?}", m.label);
             }
@@ -1811,12 +1805,17 @@ mod tests {
         click_at(&ctx, &mut view, pos);
         assert!(view.acts.is_empty(), "the first click opened early");
         click_at(&ctx, &mut view, pos);
-        let [HistoryAct::OpenDiff(target)] = view.acts.as_slice() else {
+        let [HistoryAct::OpenDiff(target, site)] = view.acts.as_slice() else {
             panic!("expected one OpenDiff act");
         };
         assert_eq!(
             (target.stage, target.path.as_str()),
             (Stage::Untracked, "b.txt")
+        );
+        assert_eq!(
+            site,
+            &Some(git::Site::Local(dir.to_path_buf())),
+            "the diff opens at this Site"
         );
         // Focus away and back: a new file appears without pressing Refresh,
         // and the selection follows b.txt to its new index.

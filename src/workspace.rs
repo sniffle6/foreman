@@ -187,6 +187,12 @@ pub enum ContentSnap {
         path: String,
         #[serde(default)]
         merge: bool,
+        /// The Remote it was read on; absent on Local (the Project's
+        /// directory), so a Local diff saves what it did before Sites. A
+        /// Remote that is gone by restore shows the error; it never falls
+        /// back to this PC's files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<PinSnap>,
     },
     Project {
         child: ManagerSnap,
