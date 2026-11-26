@@ -176,7 +176,14 @@ fn load(
     git_dir: &mut Option<PathBuf>,
 ) -> Result<Option<Status>, String> {
     let read = |args: &[&str], cap| {
-        git::output(cwd, args, cancel, cap, Duration::from_secs(30)).map_err(|e| match e {
+        git::output(
+            &git::Site::Local(cwd.into()),
+            args,
+            cancel,
+            cap,
+            Duration::from_secs(30),
+        )
+        .map_err(|e| match e {
             git::GitError::TooLarge => "Git status exceeds the 32 MiB display limit".to_owned(),
             git::GitError::Failed(stderr) => format!("Cannot read the working tree: {stderr}"),
             other => other.to_string(),

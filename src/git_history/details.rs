@@ -68,7 +68,14 @@ impl Details {
 // Runs only on a worker. The shared helper drains the pipes and kills/reaps on
 // cancel or timeout; this maps its errors to the pane's existing messages.
 fn git_output(cwd: &Path, args: &[&str], cancel: &Arc<AtomicBool>) -> Result<Vec<u8>, String> {
-    git::output(cwd, args, cancel, 32 * 1024 * 1024, Duration::from_secs(30)).map_err(|e| match e {
+    git::output(
+        &git::Site::Local(cwd.into()),
+        args,
+        cancel,
+        32 * 1024 * 1024,
+        Duration::from_secs(30),
+    )
+    .map_err(|e| match e {
         git::GitError::Cancelled | git::GitError::TimedOut => {
             "Git details cancelled or timed out".to_owned()
         }

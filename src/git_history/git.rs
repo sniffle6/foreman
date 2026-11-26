@@ -4,7 +4,7 @@
 //! completion, a push can be cancelled or timed out, taking its whole
 //! process tree (a credential helper's window included) with it.
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{
     Arc,
@@ -26,6 +26,9 @@ pub(super) enum GitError {
     TooLarge,
     /// Non-zero exit; carries trimmed stderr (may be empty).
     Failed(String),
+    /// The Site cannot run git: its Remote is gone or not Posix, or the
+    /// command cannot be sent there. Nothing was started.
+    Site(String),
     Io(String),
 }
 impl std::fmt::Display for GitError {
@@ -35,7 +38,7 @@ impl std::fmt::Display for GitError {
             Self::Cancelled => f.write_str("Git cancelled"),
             Self::TimedOut => f.write_str("Git timed out"),
             Self::TooLarge => f.write_str("Git output is too large to display"),
-            Self::Failed(e) | Self::Io(e) => f.write_str(e),
+            Self::Failed(e) | Self::Io(e) | Self::Site(e) => f.write_str(e),
         }
     }
 }
@@ -79,29 +82,128 @@ fn drain(mut pipe: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> 
     Ok((bytes, overflow))
 }
 
-/// `git --no-pager <args>` in `cwd`, piped, with no console window and no
-/// credential prompt on the (absent) terminal.
-fn command(cwd: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(cwd)
-        .arg("--no-pager")
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+/// Where a Git window runs git (`CONTEXT.md`: Site).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Site {
+    Local(PathBuf),
+    /// `remote` is a Remote's name, looked up in Settings each time a
+    /// command runs, so an edited target applies and a deleted Remote is an
+    /// error. `dir` is in the Remote's own path form (`~/app`, `/srv/app`)
+    /// and never goes near this PC's path rules.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller passes a Remote Site yet")
+    )]
+    Remote {
+        remote: String,
+        dir: String,
+    },
+}
+
+/// A read never takes optional locks; a write may.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
+/// Longest wrapped line a Remote command may be. Linux refuses one exec
+/// argument past 128 KiB (`MAX_ARG_STRLEN`), and the line is one argument
+/// to the Remote's shell; a huge commit message would hit it.
+const REMOTE_LINE_CAP: usize = 100 * 1024;
+
+/// The one place a git process is built: `git --no-pager <args>` at `site`,
+/// piped, with no console window and no credential prompt on the (absent)
+/// terminal. A Remote is resolved against Settings here, after the
+/// test-time network refusal, so no test reads the real settings file.
+fn command(site: &Site, args: &[&str], access: Access) -> Result<Command, GitError> {
+    let mut cmd = match site {
+        Site::Local(cwd) => {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(cwd)
+                .arg("--no-pager")
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0");
+            if access == Access::Read {
+                // Reads never take the index lock or refresh the index, so
+                // they never wake the repository watch.
+                cmd.env("GIT_OPTIONAL_LOCKS", "0");
+            }
+            cmd
+        }
+        Site::Remote { remote, dir } => {
+            if !crate::remote_probe::network_allowed() {
+                return Err(GitError::Site(crate::remote_probe::UNDER_TEST.into()));
+            }
+            let remotes = crate::config::Settings::load().remotes;
+            let mut cmd = Command::new("ssh");
+            cmd.args(ssh_argv(&remotes, remote, dir, args, access)?);
+            cmd
+        }
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd
+    Ok(cmd)
 }
 
-/// Start `git --no-pager <args>` in `cwd`. A watchdog thread owns the child:
+/// Pure: the `ssh` argv (after `ssh`) that runs `git --no-pager <args>` in
+/// `dir` on the Remote named `remote`. Posix Remotes only.
+fn ssh_argv(
+    remotes: &[crate::remote::Remote],
+    remote: &str,
+    dir: &str,
+    args: &[&str],
+    access: Access,
+) -> Result<Vec<String>, GitError> {
+    let r = crate::remote::find(remotes, remote).map_err(GitError::Site)?;
+    if r.shell != crate::remote::RemoteShell::Posix {
+        return Err(GitError::Site(format!(
+            "Git windows do not work on a Windows Remote yet ({})",
+            r.name
+        )));
+    }
+    if dir.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+        return Err(GitError::Site("a Git argument holds a NUL byte".into()));
+    }
+    let line = crate::remote::posix_line(&remote_script(dir, args, access));
+    if line.len() > REMOTE_LINE_CAP {
+        return Err(GitError::Site(
+            "the Git command is too long to send to a Remote".into(),
+        ));
+    }
+    Ok(crate::remote_browse::ssh_args(&r.target, line))
+}
+
+/// The Posix script a Remote runs: into `dir`, the environment, then git
+/// with each argument quoted once. No login shell: its rc-file noise would
+/// land in git's NUL-separated output. `exec`, so a killed `ssh` leaves no
+/// shell waiting on git.
+fn remote_script(dir: &str, args: &[&str], access: Access) -> String {
+    let mut s = format!(
+        "cd -- {} || exit 1\nexport GIT_TERMINAL_PROMPT=0\n",
+        crate::remote_browse::posix_target(dir)
+    );
+    if access == Access::Read {
+        s.push_str("export GIT_OPTIONAL_LOCKS=0\n");
+    }
+    s.push_str("exec git --no-pager");
+    for a in args {
+        s.push(' ');
+        s.push_str(&crate::remote::sh_quote(a));
+    }
+    s.push('\n');
+    s
+}
+
+/// Start `git --no-pager <args>` at `site`. A watchdog thread owns the child:
 /// it kills and reaps it when `cancel` is set or `timeout` passes, so a reader
 /// blocked on stdout is released. The GUI thread never calls this.
 pub(super) fn spawn(
-    cwd: &Path,
+    site: &Site,
     args: &[&str],
     cancel: &Arc<AtomicBool>,
     timeout: Option<Duration>,
@@ -109,10 +211,8 @@ pub(super) fn spawn(
     if cancel.load(Ordering::Relaxed) {
         return Err(GitError::Cancelled);
     }
-    let mut cmd = command(cwd, args);
-    // Reads never take the index lock or refresh the index, so they never
-    // wake the repository watch.
-    cmd.env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null());
+    let mut cmd = command(site, args, Access::Read)?;
+    cmd.stdin(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| GitError::Spawn(e.to_string()))?;
     let stdout = child.stdout.take().unwrap();
     let pipe = child.stderr.take().unwrap();
@@ -146,13 +246,13 @@ pub(super) fn spawn(
 
 /// One-shot read: all of stdout (at most `cap` bytes kept), then the exit verdict.
 pub(super) fn output(
-    cwd: &Path,
+    site: &Site,
     args: &[&str],
     cancel: &Arc<AtomicBool>,
     cap: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, GitError> {
-    let (stdout, exit) = spawn(cwd, args, cancel, Some(timeout))?;
+    let (stdout, exit) = spawn(site, args, cancel, Some(timeout))?;
     let drained = drain(stdout, cap);
     exit.finish()?;
     let (bytes, overflow) = drained.map_err(|e| GitError::Io(e.to_string()))?;
@@ -175,7 +275,7 @@ pub(super) fn output(
 /// simply waits: killed mid-write it would leave `index.lock` behind and
 /// wedge the repository.
 pub(super) fn write(
-    cwd: &Path,
+    site: &Site,
     args: &[&str],
     stdin: Option<&str>,
     cancel: Option<&Arc<AtomicBool>>,
@@ -184,7 +284,7 @@ pub(super) fn write(
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(GitError::Cancelled);
     }
-    let mut cmd = command(cwd, args);
+    let mut cmd = command(site, args, Access::Write)?;
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
     } else {
@@ -274,12 +374,16 @@ mod tests {
     fn flag(v: bool) -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(v))
     }
+    fn local(repo: &tempfile::TempDir) -> Site {
+        Site::Local(repo.path().to_path_buf())
+    }
 
     #[test]
     fn cancel_kills_a_child_blocked_on_a_full_pipe() {
         let (repo, blob) = big_blob();
         let cancel = flag(false);
-        let (stdout, exit) = spawn(repo.path(), &["cat-file", "-p", &blob], &cancel, None).unwrap();
+        let (stdout, exit) =
+            spawn(&local(&repo), &["cat-file", "-p", &blob], &cancel, None).unwrap();
         // Nobody reads stdout, so git blocks once the pipe buffer fills.
         std::thread::sleep(Duration::from_millis(200));
         cancel.store(true, Ordering::Relaxed);
@@ -293,7 +397,7 @@ mod tests {
     fn timeout_kills_a_blocked_child() {
         let (repo, blob) = big_blob();
         let (_stdout, exit) = spawn(
-            repo.path(),
+            &local(&repo),
             &["cat-file", "-p", &blob],
             &flag(false),
             Some(Duration::from_millis(200)),
@@ -307,7 +411,7 @@ mod tests {
         let (repo, blob) = big_blob();
         let read = |args: &[&str], cap| {
             output(
-                repo.path(),
+                &local(&repo),
                 args,
                 &flag(false),
                 cap,
@@ -327,8 +431,264 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            spawn(repo.path(), &["status"], &flag(true), None).map(|_| ()),
+            spawn(&local(&repo), &["status"], &flag(true), None).map(|_| ()),
             Err(GitError::Cancelled)
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // The Site and the Remote script builder
+    // -----------------------------------------------------------------------
+
+    use crate::remote::{Remote, RemoteShell};
+
+    fn remotes(shell: RemoteShell) -> Vec<Remote> {
+        vec![Remote {
+            name: "box".into(),
+            target: "me@box".into(),
+            shell,
+            base: String::new(),
+            dirs: Default::default(),
+        }]
+    }
+
+    /// A Local Site is the command `git` ran with before Sites: same
+    /// program, directory, argv and environment, reads with no optional
+    /// locks.
+    #[test]
+    fn a_local_site_builds_todays_command_exactly() {
+        let cwd = PathBuf::from(r"C:\some dir\it's a repo");
+        for (access, mut want) in [
+            (
+                Access::Read,
+                vec![("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")],
+            ),
+            (Access::Write, vec![("GIT_TERMINAL_PROMPT", "0")]),
+        ] {
+            let cmd = command(&Site::Local(cwd.clone()), &["status", "-z"], access).unwrap();
+            assert_eq!(cmd.get_program(), "git");
+            assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(args, ["--no-pager", "status", "-z"]);
+            let mut env: Vec<_> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str()).unwrap()))
+                .collect();
+            env.sort();
+            want.sort();
+            assert_eq!(env, want, "{access:?}");
+        }
+    }
+
+    /// Every argument shape the windows pass, each directory form, and the
+    /// read and write environments, as the exact script text.
+    #[test]
+    fn the_remote_script_quotes_every_argument_once() {
+        let cases: &[(&str, &[&str], Access, &str)] = &[
+            (
+                "~/app",
+                &["status", "--porcelain=v2", "-z", "--branch"],
+                Access::Read,
+                "cd -- \"$HOME\"/'app' || exit 1\n\
+                 export GIT_TERMINAL_PROMPT=0\n\
+                 export GIT_OPTIONAL_LOCKS=0\n\
+                 exec git --no-pager 'status' '--porcelain=v2' '-z' '--branch'\n",
+            ),
+            (
+                "/srv/app",
+                &[
+                    "commit",
+                    "-m",
+                    "Fix it's \"quoted\"\n\nBody $HOME `x` \\n é\n",
+                ],
+                Access::Write,
+                "cd -- '/srv/app' || exit 1\n\
+                 export GIT_TERMINAL_PROMPT=0\n\
+                 exec git --no-pager 'commit' '-m' 'Fix it'\\''s \"quoted\"\n\nBody $HOME `x` \\n é\n'\n",
+            ),
+            (
+                "~/my app's",
+                &[
+                    "--literal-pathspecs",
+                    "add",
+                    "--",
+                    "-dash file.txt",
+                    "dir with space/a\"b'c.txt",
+                ],
+                Access::Write,
+                "cd -- \"$HOME\"/'my app'\\''s' || exit 1\n\
+                 export GIT_TERMINAL_PROMPT=0\n\
+                 exec git --no-pager '--literal-pathspecs' 'add' '--' '-dash file.txt' 'dir with space/a\"b'\\''c.txt'\n",
+            ),
+            (
+                "/srv/my app",
+                &["rev-parse", "--absolute-git-dir"],
+                Access::Read,
+                "cd -- '/srv/my app' || exit 1\n\
+                 export GIT_TERMINAL_PROMPT=0\n\
+                 export GIT_OPTIONAL_LOCKS=0\n\
+                 exec git --no-pager 'rev-parse' '--absolute-git-dir'\n",
+            ),
+            (
+                "~",
+                &["log", "-1", "--format=%B"],
+                Access::Read,
+                "cd -- \"$HOME\" || exit 1\n\
+                 export GIT_TERMINAL_PROMPT=0\n\
+                 export GIT_OPTIONAL_LOCKS=0\n\
+                 exec git --no-pager 'log' '-1' '--format=%B'\n",
+            ),
+        ];
+        for (dir, args, access, want) in cases {
+            assert_eq!(remote_script(dir, args, *access), *want, "{dir} {args:?}");
+        }
+    }
+
+    /// The argv is `remote_browse::ssh_args` for the Remote's target around
+    /// the `posix_line` wrap; the name resolves without case.
+    #[test]
+    fn a_remote_site_is_one_ssh_with_the_wrapped_script() {
+        let args = ["status", "-z"];
+        let argv = ssh_argv(
+            &remotes(RemoteShell::Posix),
+            "BOX",
+            "~/app",
+            &args,
+            Access::Read,
+        )
+        .unwrap();
+        let line = crate::remote::posix_line(&remote_script("~/app", &args, Access::Read));
+        assert_eq!(argv, crate::remote_browse::ssh_args("me@box", line));
+        assert_eq!(
+            argv[..7],
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "--",
+                "me@box"
+            ]
+        );
+        assert_eq!(argv.len(), 8, "the script is one word");
+    }
+
+    /// What the builder refuses, each as `GitError::Site` with nothing
+    /// started: a deleted Remote, a Windows one, a NUL, a line too long.
+    #[test]
+    fn the_builder_refuses_what_cannot_run() {
+        let posix = remotes(RemoteShell::Posix);
+        let refused = |remotes: &[Remote], name, dir, args: &[&str]| match ssh_argv(
+            remotes,
+            name,
+            dir,
+            args,
+            Access::Write,
+        ) {
+            Err(GitError::Site(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(refused(&posix, "gone", "~/app", &["status"]).contains("no Remote named"));
+        assert!(refused(&[], "box", "~/app", &["status"]).contains("none are set up"));
+        for shell in [RemoteShell::Pwsh, RemoteShell::WindowsPowerShell] {
+            assert!(
+                refused(&remotes(shell), "box", "~/app", &["status"]).contains("Windows Remote")
+            );
+        }
+        assert!(refused(&posix, "box", "~/a\0b", &["status"]).contains("NUL"));
+        assert!(refused(&posix, "box", "~/app", &["add", "a\0b"]).contains("NUL"));
+        let huge = "m".repeat(REMOTE_LINE_CAP);
+        assert!(refused(&posix, "box", "~/app", &["commit", "-m", &huge]).contains("too long"));
+        // Just under the cap still goes.
+        let fits = "m".repeat(REMOTE_LINE_CAP / 2);
+        assert!(
+            ssh_argv(
+                &posix,
+                "box",
+                "~/app",
+                &["commit", "-m", &fits],
+                Access::Write
+            )
+            .is_ok()
+        );
+    }
+
+    /// Under `cfg(test)` a Remote Site never reaches `ssh` (or the settings
+    /// file): spawn, output and write all refuse, and each refusal counts.
+    #[test]
+    fn under_test_a_remote_site_starts_nothing() {
+        let site = Site::Remote {
+            remote: "box".into(),
+            dir: "~/app".into(),
+        };
+        let before = crate::remote_probe::refused();
+        let under_test = Err(GitError::Site(crate::remote_probe::UNDER_TEST.into()));
+        assert_eq!(
+            spawn(&site, &["status"], &flag(false), None).map(|_| ()),
+            under_test
+        );
+        assert_eq!(
+            output(
+                &site,
+                &["status"],
+                &flag(false),
+                1024,
+                Duration::from_secs(1)
+            )
+            .map(|_| ()),
+            under_test
+        );
+        assert_eq!(
+            write(&site, &["commit"], Some("x"), None, None).map(|_| ()),
+            under_test
+        );
+        assert_eq!(crate::remote_probe::refused(), before + 3);
+    }
+
+    /// The wrapped script run by a real `sh`, with `git` swapped for a
+    /// printer: the shell lands in a directory with a space and a quote
+    /// under `$HOME`, each environment is what it should be, and every
+    /// argument arrives as itself. Skips when `sh` is not on PATH.
+    #[test]
+    fn a_real_sh_receives_every_argument_intact() {
+        let have_sh = Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !have_sh {
+            eprintln!("skipped: no sh");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("it's my app")).unwrap();
+        let args = [
+            "commit",
+            "-m",
+            "Subject with 'single' and \"double\"\n\nBody $HOME `whoami` $(id) \\ é\n",
+            "--",
+            "-dash file.txt",
+            "dir with space/a\"b'c.txt",
+            "*",
+        ];
+        for (access, locks) in [(Access::Read, "0"), (Access::Write, "unset")] {
+            let script = remote_script("~/it's my app", &args, access);
+            let printer =
+                r#"printf '%s\0' "$PWD" "$GIT_TERMINAL_PROMPT" "${GIT_OPTIONAL_LOCKS-unset}""#;
+            assert_eq!(script.matches("exec git").count(), 1);
+            let script = script.replace("exec git", printer);
+            let out = Command::new("sh")
+                .args(["-c", &crate::remote::posix_line(&script)])
+                .env("HOME", home.path().to_string_lossy().replace('\\', "/"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            let got: Vec<&str> = text.strip_suffix('\0').unwrap().split('\0').collect();
+            assert!(got[0].ends_with("/it's my app"), "{got:?}");
+            assert_eq!(got[1..3], ["0", locks]);
+            assert_eq!(got[3], "--no-pager");
+            assert_eq!(got[4..], args);
+        }
     }
 }

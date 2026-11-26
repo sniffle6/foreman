@@ -308,7 +308,7 @@ pub const TOO_LONG: &str =
     "This path is too long to list on a Windows Remote. Type the path instead.";
 
 /// `dir` as a Posix word: home through `"$HOME"`, the rest quoted once.
-fn posix_target(dir: &str) -> String {
+pub(crate) fn posix_target(dir: &str) -> String {
     match crate::remote::home_relative(dir) {
         Some("") => "\"$HOME\"".to_string(),
         Some(rest) => format!("\"$HOME\"/{}", crate::remote::sh_quote(rest)),

@@ -346,7 +346,7 @@ fn local_path(path: &Path) -> Option<PathBuf> {
 
 fn discover(cwd: &Path) -> Option<Layout> {
     let out = git::output(
-        cwd,
+        &git::Site::Local(cwd.into()),
         &[
             "rev-parse",
             "--show-toplevel",
@@ -431,7 +431,7 @@ fn start(layout: Layout, ctx: egui::Context) -> Option<RepoWatch> {
 
 fn ignored_paths(worktree: &Path) -> Ignored {
     git::output(
-        worktree,
+        &git::Site::Local(worktree.into()),
         &[
             "ls-files",
             "--others",
@@ -1083,7 +1083,14 @@ mod tests {
         let before = quiet(&w);
         let cancel = Arc::new(AtomicBool::new(false));
         let read = |args: &[&str]| {
-            git::output(dir, args, &cancel, 32 << 20, Duration::from_secs(30)).unwrap();
+            git::output(
+                &git::Site::Local(dir.into()),
+                args,
+                &cancel,
+                32 << 20,
+                Duration::from_secs(30),
+            )
+            .unwrap();
         };
         for _ in 0..3 {
             read(&[

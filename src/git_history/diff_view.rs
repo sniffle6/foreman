@@ -248,7 +248,13 @@ fn run(
     cap: usize,
 ) -> Result<Vec<u8>, git::GitError> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    git::output(cwd, &args, cancel, cap, Duration::from_secs(30))
+    git::output(
+        &git::Site::Local(cwd.into()),
+        &args,
+        cancel,
+        cap,
+        Duration::from_secs(30),
+    )
 }
 
 fn message(e: git::GitError) -> String {

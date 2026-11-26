@@ -124,6 +124,12 @@ _Avoid_: SSH tab, remote terminal.
 The per-Session reverse forward a Remote Session's agent uses to reach this PC.
 _Avoid_: port forward (generic), connection.
 
+**Site**:
+Where a Git window runs git: this PC and a directory, or a Remote and a
+directory there.
+_Avoid_: place (`remote::Place` is where a launch puts its Win; Placement is
+taken too), location, target (the ssh address), host.
+
 **Ready**:
 The state a Session reaches once it has answered the program's startup
 device-status query; injected input only lands after a Session is Ready.

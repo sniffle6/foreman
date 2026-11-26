@@ -122,10 +122,16 @@ fn over_paths(cwd: &Path, args: &[&str], paths: &[String]) -> Result<String, Git
     let mut all = vec!["--literal-pathspecs"];
     all.extend(args);
     if paths.is_empty() {
-        return git::write(cwd, &all, None, None, None);
+        return git::write(&git::Site::Local(cwd.into()), &all, None, None, None);
     }
     all.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
-    git::write(cwd, &all, Some(&paths.join("\0")), None, None)
+    git::write(
+        &git::Site::Local(cwd.into()),
+        &all,
+        Some(&paths.join("\0")),
+        None,
+        None,
+    )
 }
 
 /// Worker-only: run one write. `cancel` only reaches a push; every other
@@ -314,7 +320,15 @@ fn draft_prompt(
     paths: Option<&[String]>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    let read = |args: &[&str], cap| git::output(cwd, args, cancel, cap, READ_TIMEOUT);
+    let read = |args: &[&str], cap| {
+        git::output(
+            &git::Site::Local(cwd.into()),
+            args,
+            cancel,
+            cap,
+            READ_TIMEOUT,
+        )
+    };
     let born = read(&["rev-parse", "--verify", "-q", "HEAD"], 4096).is_ok();
     // Before the first commit there is no HEAD: staged adds, then
     // intent-to-add files (which only the index-to-worktree diff shows).
@@ -430,7 +444,7 @@ fn draft(
 /// Worker-only: the last commit's message, for Amend.
 fn last_message(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let bytes = git::output(
-        cwd,
+        &git::Site::Local(cwd.into()),
         &["log", "-1", "--format=%B"],
         cancel,
         64 * 1024,
@@ -1285,7 +1299,7 @@ mod tests {
         let timeout = Duration::from_secs(30);
         let worker = std::thread::spawn(move || {
             git::write(
-                &dir,
+                &git::Site::Local(dir),
                 &["push", "origin", "refs/heads/main:refs/heads/main"],
                 None,
                 None,

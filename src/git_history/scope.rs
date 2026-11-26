@@ -109,7 +109,7 @@ fn group(refnames: &str, head: Option<String>, upstream: Option<String>) -> Bran
 }
 
 fn text(cwd: &Path, args: &[&str], cancel: &Arc<AtomicBool>) -> Result<String, git::GitError> {
-    git::output(cwd, args, cancel, CAP, TIMEOUT)
+    git::output(&git::Site::Local(cwd.into()), args, cancel, CAP, TIMEOUT)
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
 }
 

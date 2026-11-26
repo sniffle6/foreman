@@ -65,8 +65,14 @@ impl Target {
 /// Worker-only: where a push from `cwd` goes.
 pub(super) fn target(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<Target, String> {
     let read = |args: &[&str]| {
-        git::output(cwd, args, cancel, 64 * 1024, READ_TIMEOUT)
-            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+        git::output(
+            &git::Site::Local(cwd.into()),
+            args,
+            cancel,
+            64 * 1024,
+            READ_TIMEOUT,
+        )
+        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
     };
     let branch = read(&["symbolic-ref", "--short", "-q", "HEAD"])
         .map_err(|_| "Detached HEAD: check out a branch to push".to_owned())?;
@@ -124,7 +130,13 @@ pub(super) fn push(
 ) -> Result<String, String> {
     let args = target.push_args();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match git::write(cwd, &args, None, Some(cancel), Some(PUSH_TIMEOUT)) {
+    match git::write(
+        &git::Site::Local(cwd.into()),
+        &args,
+        None,
+        Some(cancel),
+        Some(PUSH_TIMEOUT),
+    ) {
         Ok(_) => Ok(format!("Pushed {} → {}", target.branch, target.label())),
         Err(GitError::Failed(text)) if rejected(&text) => Err(format!(
             "Push REJECTED: the remote has commits this branch does not. \
@@ -159,8 +171,14 @@ pub(super) fn outgoing(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<Outgoing,
     let range = target.outgoing_range();
     let mut args = vec!["log", "--no-color", "--format=%h%x1f%s", &count];
     args.extend(range.iter().map(String::as_str));
-    let log = git::output(cwd, &args, cancel, 1 << 20, READ_TIMEOUT)
-        .map_err(|e| format!("Cannot read the outgoing commits: {e}"))?;
+    let log = git::output(
+        &git::Site::Local(cwd.into()),
+        &args,
+        cancel,
+        1 << 20,
+        READ_TIMEOUT,
+    )
+    .map_err(|e| format!("Cannot read the outgoing commits: {e}"))?;
     let mut commits: Vec<(String, String)> = String::from_utf8_lossy(&log)
         .lines()
         .filter_map(|l| l.split_once('\u{1f}'))

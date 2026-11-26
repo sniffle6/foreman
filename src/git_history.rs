@@ -482,7 +482,8 @@ fn stream_history(
     ];
     args.extend(revisions.iter().map(String::as_str));
     args.push("--");
-    let (stdout, exit) = git::spawn(&cwd, &args, cancel, None).map_err(|e| e.to_string())?;
+    let (stdout, exit) = git::spawn(&git::Site::Local(cwd.clone()), &args, cancel, None)
+        .map_err(|e| e.to_string())?;
     let mut resolved = Some(resolved);
     let mut reader = BufReader::new(stdout);
     let mut exit = Some(exit);
