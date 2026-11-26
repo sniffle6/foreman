@@ -107,10 +107,32 @@ enum Access {
     Write,
 }
 
-/// Longest wrapped line a Remote command may be. Linux refuses one exec
-/// argument past 128 KiB (`MAX_ARG_STRLEN`), and the line is one argument
-/// to the Remote's shell; a huge commit message would hit it.
-const REMOTE_LINE_CAP: usize = 100 * 1024;
+/// Longest local `ssh` command line a Remote command may need, in UTF-16
+/// units. The wrapped script is one argument to `ssh.exe` on this PC, and
+/// `CreateProcess` refuses a command line past 32,767 units (its NUL
+/// included): past that a huge commit message would fail at spawn as an OS
+/// error instead of saying why. It also keeps the line under the second
+/// limit, Linux's 128 KiB for one exec argument (`MAX_ARG_STRLEN`), since
+/// the line is one argument to the Remote's shell.
+const LOCAL_LINE_CAP: usize = 32_766;
+
+/// Room for `ssh` as argv[0] of that command line: a quoted full path at
+/// worst.
+const PROGRAM_ROOM: usize = 260 + 3;
+
+/// An upper bound on the Windows command line `ssh <args>` becomes: each
+/// argument quoted, a space before it, and every `"` and `\` escaped (std
+/// only escapes a `\` before a quote, so counting them all is safe).
+fn local_line_len(args: &[String]) -> usize {
+    PROGRAM_ROOM
+        + args
+            .iter()
+            .map(|a| {
+                let escaped = a.chars().filter(|&c| c == '"' || c == '\\').count();
+                1 + 2 + a.encode_utf16().count() + escaped
+            })
+            .sum::<usize>()
+}
 
 /// The one place a git process is built: `git --no-pager <args>` at `site`,
 /// piped, with no console window and no credential prompt on the (absent)
@@ -170,12 +192,13 @@ fn ssh_argv(
         return Err(GitError::Site("a Git argument holds a NUL byte".into()));
     }
     let line = crate::remote::posix_line(&remote_script(dir, args, access));
-    if line.len() > REMOTE_LINE_CAP {
+    let argv = crate::remote_browse::ssh_args(&r.target, line);
+    if local_line_len(&argv) > LOCAL_LINE_CAP {
         return Err(GitError::Site(
             "the Git command is too long to send to a Remote".into(),
         ));
     }
-    Ok(crate::remote_browse::ssh_args(&r.target, line))
+    Ok(argv)
 }
 
 /// The Posix script a Remote runs: into `dir`, the environment, then git
@@ -598,20 +621,59 @@ mod tests {
         }
         assert!(refused(&posix, "box", "~/a\0b", &["status"]).contains("NUL"));
         assert!(refused(&posix, "box", "~/app", &["add", "a\0b"]).contains("NUL"));
-        let huge = "m".repeat(REMOTE_LINE_CAP);
-        assert!(refused(&posix, "box", "~/app", &["commit", "-m", &huge]).contains("too long"));
-        // Just under the cap still goes.
-        let fits = "m".repeat(REMOTE_LINE_CAP / 2);
+        // The cap binds on the whole local command line: find the longest
+        // message that goes, then check it sits right under the cap and one
+        // more byte is over it and refused.
+        let commit = |n: usize| {
+            let m = "m".repeat(n);
+            ssh_argv(&posix, "box", "~/app", &["commit", "-m", &m], Access::Write)
+        };
+        let (mut fits, mut over) = (0, LOCAL_LINE_CAP);
+        while over - fits > 1 {
+            let mid = (fits + over) / 2;
+            if commit(mid).is_ok() {
+                fits = mid;
+            } else {
+                over = mid;
+            }
+        }
+        let longest = commit(fits).unwrap();
+        let under = local_line_len(&longest);
         assert!(
-            ssh_argv(
-                &posix,
-                "box",
-                "~/app",
-                &["commit", "-m", &fits],
-                Access::Write
-            )
-            .is_ok()
+            under <= LOCAL_LINE_CAP && under > LOCAL_LINE_CAP - 8,
+            "{under}"
         );
+        // And Windows really starts it: the bound only ever overestimates.
+        // Any local program will do; git refuses `-T` and that is fine.
+        assert!(
+            Command::new("git")
+                .args(&longest)
+                .stdin(Stdio::null())
+                .output()
+                .is_ok(),
+            "the longest accepted line did not start"
+        );
+        // The limit is real: well past it, Windows will not start it at all.
+        #[cfg(windows)]
+        assert!(
+            Command::new("git")
+                .arg("x".repeat(LOCAL_LINE_CAP + 1024))
+                .stdin(Stdio::null())
+                .output()
+                .is_err()
+        );
+        let m = "m".repeat(over);
+        let line = crate::remote::posix_line(&remote_script(
+            "~/app",
+            &["commit", "-m", &m],
+            Access::Write,
+        ));
+        let past = local_line_len(&crate::remote_browse::ssh_args("me@box", line));
+        assert!(past > LOCAL_LINE_CAP, "{past}");
+        assert!(refused(&posix, "box", "~/app", &["commit", "-m", &m]).contains("too long"));
+        // The old 100 KiB cap let a 40 KB message through to a spawn failure.
+        let big = "m".repeat(40_000);
+        assert!(refused(&posix, "box", "~/app", &["commit", "-m", &big]).contains("too long"));
     }
 
     /// Under `cfg(test)` a Remote Site never reaches `ssh` (or the settings
