@@ -227,9 +227,10 @@ impl DetailsView {
     pub(super) fn selected(&self) -> Option<&str> {
         self.request.as_ref().map(|r| r.hash.as_str())
     }
-    /// Read `hash`'s details at `site` on a worker.
+    /// Read `hash`'s details at `site` on a worker. The same commit again
+    /// reads again only after a failed read (a click is its Retry).
     pub(super) fn select(&mut self, site: Site, hash: String, ctx: egui::Context) {
-        if self.selected() == Some(&hash) {
+        if self.selected() == Some(&hash) && !matches!(self.result, Some(Err(_))) {
             return;
         }
         self.clear();
@@ -831,5 +832,32 @@ mod tests {
         let message = |rev: &str| read(dir, rev).message;
         assert_eq!(message("HEAD~2"), "  Indented 日本語\n\n\tBody.");
         assert_eq!(message("HEAD~1"), "");
+    }
+
+    /// The same commit again reads nothing while its read is out or done,
+    /// and reads again after a failure: clicking it is the Retry.
+    #[test]
+    fn the_same_commit_again_reads_again_only_after_a_failure() {
+        let mut view = DetailsView::default();
+        let ask = |view: &mut DetailsView| {
+            let (_tx, receiver) = mpsc::sync_channel(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            view.request = Some(Request {
+                hash: "h".into(),
+                cancel: cancel.clone(),
+                receiver,
+            });
+            cancel
+        };
+        let site = || Site::Local(PathBuf::new());
+        let loading = ask(&mut view);
+        view.select(site(), "h".into(), egui::Context::default());
+        assert!(!loading.load(Ordering::Relaxed), "the read runs on");
+        let failed = ask(&mut view);
+        view.result = Some(Err("Connection to box closed".into()));
+        view.select(site(), "h".into(), egui::Context::default());
+        assert!(failed.load(Ordering::Relaxed), "a new read replaces it");
+        assert!(view.result.is_none());
+        assert_eq!(view.selected(), Some("h"));
     }
 }

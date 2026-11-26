@@ -235,21 +235,22 @@ Without a live watch (see below), the window becoming active stands in for
 the event: it re-checks the fingerprint the same way, so the pill or the
 silent re-read still happen, only on focus instead of at once.
 
-On a Remote (the strip names the Site; unpinned, History follows the last
-focused terminal as Git Changes does):
+On a Remote:
 
-- A refresh is one ssh: scope, fingerprint and `git log` all go over one
-  `git::Reads` link, and later pages come from that same log as you scroll.
-  So the ssh (and `git log` there) stays open until the log is read to its
-  end or the window re-reads or closes. A link that died meanwhile only
-  shows when the next page is asked for, as the Remote error with Retry.
-- A ref check (focus, or an agent on that Remote going idle) is one more
-  ssh; a commit click is one ssh of three reads. Nothing runs on hover.
+- A refresh is one ssh: scope, fingerprint and `git log` over one
+  `git::Reads` link, later pages read from that same log.
+- The link is let go after 60 s with no page asked for (`REMOTE_IDLE`): a
+  window left open keeps no ssh and no `git log` running on the Remote. The
+  next page opens one more link and goes on with `--skip=<commits read>`;
+  the lane layout lives in the worker thread, so the rows join up. If the
+  scope's fingerprint changed in the gap, it re-reads from the top instead
+  of stitching two histories.
+- A page that fails after rows keeps them (and the selection); the error
+  and Retry sit at the end of the list, and nothing more is asked for
+  until Retry. A failure shows only when the next page is asked for.
 - Commit details read line-separated (`METADATA` in `details.rs`), not
   NUL-separated: a Remote's text answers go through `$(...)`, which drops
   NULs. The trailing `.` keeps the message's own end.
-- A Site change blanks the timeline (no other Site's rows under the strip)
-  and keeps the scope; a branch the new Site lacks falls back to Current.
 
 A re-read (pill, silent, Refresh, or a scope change) keeps the old rows
 and count painted until the new stream's first page lands, then swaps them

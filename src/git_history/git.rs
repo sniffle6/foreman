@@ -18,7 +18,7 @@ const STDERR_CAP: usize = 16 * 1024;
 /// Each of a write's stdout and stderr: room for a chatty hook.
 const WRITE_OUTPUT_CAP: usize = 64 * 1024;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum GitError {
     Spawn(String),
     Cancelled,
@@ -55,8 +55,32 @@ pub(super) struct Exit {
     /// Tells this child's watchdog alone to kill it (the caller's cancel
     /// flag may be shared with other reads).
     kill: Arc<AtomicBool>,
+    /// Lifts the watchdog's timeout from now on.
+    lift: Arc<AtomicBool>,
 }
 impl Exit {
+    /// Kill the child (on a Remote: the local `ssh`, which ends the git
+    /// there on its closed pipe) and reap it. Its verdict is dropped.
+    pub(super) fn end(self) {
+        self.kill.store(true, Ordering::Relaxed);
+        let _ = self.status.recv();
+    }
+    /// [`finish`](Self::finish) if the child ends within `wait`; else kill
+    /// it and say nothing (`Ok`). For a read that broke off while the child
+    /// may still be writing.
+    pub(super) fn finish_within(self, wait: Duration) -> Result<(), GitError> {
+        match self.status.recv_timeout(wait) {
+            Ok(status) => {
+                let status = status?;
+                let stderr = self.stderr.join().unwrap_or_default();
+                verdict(status.code(), status.success(), self.ssh, &stderr)
+            }
+            Err(_) => {
+                self.end();
+                Ok(())
+            }
+        }
+    }
     /// End a read whose output went past its cap: kill it rather than let
     /// it stream to its end (over ssh, a huge file would cross the link in
     /// full, or run into the timeout). The verdict is `TooLarge`, never the
@@ -425,13 +449,15 @@ fn start(
     let stop = cancel.clone();
     let kill = Arc::new(AtomicBool::new(false));
     let killed = kill.clone();
+    let lift = Arc::new(AtomicBool::new(false));
+    let lifted = lift.clone();
     let start = Instant::now();
     std::thread::spawn(move || {
         let outcome = loop {
             if stop.load(Ordering::Relaxed) || killed.load(Ordering::Relaxed) {
                 break Err(GitError::Cancelled);
             }
-            if timeout.is_some_and(|t| start.elapsed() > t) {
+            if timeout.is_some_and(|t| start.elapsed() > t) && !lifted.load(Ordering::Relaxed) {
                 break Err(GitError::TimedOut);
             }
             match child.try_wait() {
@@ -454,6 +480,7 @@ fn start(
             status,
             ssh,
             kill,
+            lift,
         },
     ))
 }
@@ -553,6 +580,11 @@ pub(super) fn output_probed(
 /// Most of one answer a [`Reads`] keeps.
 const ANSWER_CAP: usize = 64 * 1024;
 
+/// How long a Remote link that ends in a [`Reads::stream`] has for the
+/// reads before it (as Git Changes has for its whole read). The stream
+/// itself has no limit, as the local one has none.
+const STREAM_PREAMBLE: Duration = Duration::from_secs(30);
+
 /// Reads at one Site where each may need what the one before answered (the
 /// push dialog: the branch, then its upstream, then the commits that would
 /// go there), so [`output_probed`]'s fixed list cannot carry them. Locally
@@ -564,9 +596,9 @@ const ANSWER_CAP: usize = 64 * 1024;
 pub(super) struct Reads<'a> {
     cancel: &'a Arc<AtomicBool>,
     timeout: Duration,
-    /// The whole Remote link's limit; `None` for a link that ends in a
-    /// [`stream`](Self::stream), which lives as long as its reader.
-    link_timeout: Option<Duration>,
+    /// The Remote link's limit. A [`stream`](Self::stream) lifts it: the
+    /// reads before it are bounded, the stream is not.
+    link_timeout: Duration,
     at: At,
 }
 
@@ -575,8 +607,9 @@ enum At {
     /// A Remote before its first read: the ssh to start, or why none can.
     Unstarted(Result<Command, GitError>),
     Open(Link),
-    /// A failure ended the link; it was reported once.
-    Closed,
+    /// The link ended: by this failure, which every later read reports
+    /// again, or (`None`) handed to a stream.
+    Closed(Option<GitError>),
 }
 
 struct Link {
@@ -597,6 +630,10 @@ impl Link {
     }
     /// The next frame (at most `cap` bytes), or the link's failure.
     fn answer(&mut self, cap: usize) -> Result<Option<String>, GitError> {
+        frame(&self.raw(cap)?)
+    }
+    /// The next frame's bytes, its NUL taken off.
+    fn raw(&mut self, cap: usize) -> Result<Vec<u8>, GitError> {
         let mut bytes = Vec::new();
         let read = (&mut self.stdout)
             .take(cap as u64 + 1)
@@ -604,7 +641,7 @@ impl Link {
         match read {
             Ok(_) if bytes.last() == Some(&0) => {
                 bytes.pop();
-                frame(&bytes)
+                Ok(bytes)
             }
             Ok(_) if bytes.len() > cap => Err(GitError::TooLarge),
             _ => Err(self.fail()),
@@ -627,14 +664,15 @@ const CLOSED: &str = "The link to the Remote is already closed";
 impl<'a> Reads<'a> {
     pub(super) fn new(site: &Site, cancel: &'a Arc<AtomicBool>, timeout: Duration) -> Self {
         Self {
-            link_timeout: Some(timeout),
+            link_timeout: timeout,
             ..Self::streaming(site, cancel, timeout)
         }
     }
     /// Reads that end in a [`stream`](Self::stream): `timeout` covers each
-    /// local read and nothing on a Remote, whose link lives as long as the
-    /// stream's reader does (the local stream has no timeout either). A
-    /// dead link still ends by itself (`KEEP_ALIVE`), and cancel ends it.
+    /// local read; on a Remote the reads before the stream share
+    /// [`STREAM_PREAMBLE`], and the stream has no limit (the local stream
+    /// has none either). A dead link still ends by itself (`KEEP_ALIVE`),
+    /// and cancel ends it.
     pub(super) fn streaming(site: &Site, cancel: &'a Arc<AtomicBool>, timeout: Duration) -> Self {
         let at = match site {
             Site::Local(_) => At::Local(site.clone()),
@@ -646,7 +684,7 @@ impl<'a> Reads<'a> {
         Self {
             cancel,
             timeout,
-            link_timeout: None,
+            link_timeout: STREAM_PREAMBLE,
             at,
         }
     }
@@ -656,11 +694,11 @@ impl<'a> Reads<'a> {
         Self {
             cancel,
             timeout,
-            link_timeout: Some(timeout),
+            link_timeout: timeout,
             at: At::Unstarted(Ok(piped(cmd))),
         }
     }
-    /// [`over`](Self::over), ending in a stream: no limit on the link.
+    /// [`over`](Self::over), ending in a stream, as [`streaming`](Self::streaming).
     #[cfg(test)]
     pub(super) fn streaming_over(
         cmd: Command,
@@ -668,7 +706,7 @@ impl<'a> Reads<'a> {
         timeout: Duration,
     ) -> Self {
         Self {
-            link_timeout: None,
+            link_timeout: STREAM_PREAMBLE,
             ..Self::over(cmd, cancel, timeout)
         }
     }
@@ -677,19 +715,47 @@ impl<'a> Reads<'a> {
             return Err(GitError::Cancelled);
         }
         if matches!(self.at, At::Unstarted(_)) {
-            let At::Unstarted(cmd) = std::mem::replace(&mut self.at, At::Closed) else {
+            let At::Unstarted(cmd) = std::mem::replace(&mut self.at, At::Closed(None)) else {
                 unreachable!()
             };
-            let (stdin, stdout, exit) = start(cmd?, true, self.cancel, self.link_timeout, true)?;
-            self.at = At::Open(Link {
-                stdin,
-                stdout: BufReader::new(stdout),
-                exit: Some(exit),
-            });
+            let timeout = Some(self.link_timeout);
+            match cmd.and_then(|cmd| start(cmd, true, self.cancel, timeout, true)) {
+                Ok((stdin, stdout, exit)) => {
+                    self.at = At::Open(Link {
+                        stdin,
+                        stdout: BufReader::new(stdout),
+                        exit: Some(exit),
+                    })
+                }
+                Err(e) => self.at = At::Closed(Some(e)),
+            }
         }
         match &mut self.at {
             At::Open(link) => Ok(link),
+            At::Closed(Some(e)) => Err(e.clone()),
             _ => Err(GitError::Io(CLOSED.into())),
+        }
+    }
+    /// Run `send` on the link; a failure closes it for good.
+    fn over_link<T>(
+        &mut self,
+        send: impl FnOnce(&mut Link) -> Result<T, GitError>,
+    ) -> Result<T, GitError> {
+        let answer = self.link().and_then(send);
+        if let Err(e) = &answer
+            && matches!(self.at, At::Open(_))
+        {
+            self.at = At::Closed(Some(e.clone()));
+        }
+        answer
+    }
+    /// The failure that ended a Remote link, if one did. A caller that let
+    /// some reads fail quietly (a probe's "no") asks this after them, so a
+    /// dead link is never taken for git's answer. Always `Ok` locally.
+    pub(super) fn alive(&self) -> Result<(), GitError> {
+        match &self.at {
+            At::Closed(Some(e)) => Err(e.clone()),
+            _ => Ok(()),
         }
     }
     /// A read answered with its trimmed stdout, which must be text, or
@@ -713,12 +779,26 @@ impl<'a> Reads<'a> {
             };
         }
         let request = request(b'p', args)?;
-        let link = self.link()?;
-        let answer = link.send(&request).and_then(|_| link.answer(cap));
-        if answer.is_err() {
-            self.at = At::Closed;
+        self.over_link(|link| link.send(&request).and_then(|_| link.answer(cap)))
+    }
+    /// A read whose failure keeps git's own text on both Sites: a Remote
+    /// answers it with stdout and stderr together, so it is for a check
+    /// whose success prints nothing on stderr (`rev-parse --git-dir`).
+    /// Tells "not a repository" from no git there or a refused directory.
+    pub(super) fn check(&mut self, args: &[&str]) -> Result<String, GitError> {
+        if let At::Local(site) = &self.at {
+            return output(site, args, self.cancel, ANSWER_CAP, self.timeout)
+                .map(|b| String::from_utf8_lossy(&b).trim().to_owned());
         }
-        answer
+        let request = request(b'e', args)?;
+        let bytes =
+            self.over_link(|link| link.send(&request).and_then(|_| link.raw(ANSWER_CAP)))?;
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_owned();
+        match bytes.split_first() {
+            Some((b'0', out)) => Ok(text(out)),
+            Some((b'2', err)) => Err(GitError::Failed(text(err))),
+            _ => Err(garbled()),
+        }
     }
     /// A read as [`output`] gives it: locally exactly that, git's stderr
     /// and all. On a Remote it is an [`ask`](Self::ask): trimmed text, and
@@ -745,8 +825,8 @@ impl<'a> Reads<'a> {
             return Ok((BufReader::new(stdout), exit));
         }
         let request = request(b'x', args)?;
-        self.link()?.send(&request)?;
-        let At::Open(mut link) = std::mem::replace(&mut self.at, At::Closed) else {
+        self.over_link(|link| link.send(&request))?;
+        let At::Open(mut link) = std::mem::replace(&mut self.at, At::Closed(None)) else {
             return Err(GitError::Io(CLOSED.into()));
         };
         link.stdin = None;
@@ -754,6 +834,8 @@ impl<'a> Reads<'a> {
             .exit
             .take()
             .ok_or_else(|| GitError::Io(CLOSED.into()))?;
+        // The reads before it were bounded; the stream is not.
+        exit.lift.store(true, Ordering::Relaxed);
         Ok((link.stdout, exit))
     }
     /// The last read: all of its stdout (at most `cap` bytes kept), failing
@@ -785,7 +867,8 @@ impl<'a> Reads<'a> {
 /// The Remote script behind [`Reads`]: into `dir` with the read
 /// environment, then one request at a time from stdin, as [`request`]
 /// writes them. A probe (`p`) answers as [`probed_script`]'s do, its stderr
-/// dropped; the last (`x`) is exec'd as a plain read. Git's stdin is
+/// dropped; a check (`e`) keeps stderr with stdout and fails as `2<text>`;
+/// the last (`x`) is exec'd as a plain read. Git's stdin is
 /// `/dev/null`, so no command can eat the requests behind it. EOF ends it.
 pub(super) fn dialogue_script(dir: &str) -> String {
     let mut s = script_head(dir, Access::Read);
@@ -794,6 +877,8 @@ pub(super) fn dialogue_script(dir: &str) -> String {
         "set --\n",
         "while IFS= read -r a && [ \"$a\" != . ]; do set -- \"$@\" \"${a#:}\"; done\n",
         "if [ \"$op\" = x ]; then exec git --no-pager \"$@\" </dev/null; fi\n",
+        "if [ \"$op\" = e ]; then if o=$(git --no-pager \"$@\" 2>&1 </dev/null); ",
+        "then printf '0%s\\0' \"$o\"; else printf '2%s\\0' \"$o\"; fi; continue; fi\n",
         "if o=$(git --no-pager \"$@\" 2>/dev/null </dev/null); ",
         "then printf '0%s\\0' \"$o\"; else printf '1\\0'; fi\n",
         "done\n",
@@ -1551,6 +1636,8 @@ mod tests {
              set --\n\
              while IFS= read -r a && [ \"$a\" != . ]; do set -- \"$@\" \"${a#:}\"; done\n\
              if [ \"$op\" = x ]; then exec git --no-pager \"$@\" </dev/null; fi\n\
+             if [ \"$op\" = e ]; then if o=$(git --no-pager \"$@\" 2>&1 </dev/null); \
+             then printf '0%s\\0' \"$o\"; else printf '2%s\\0' \"$o\"; fi; continue; fi\n\
              if o=$(git --no-pager \"$@\" 2>/dev/null </dev/null); \
              then printf '0%s\\0' \"$o\"; else printf '1\\0'; fi\n\
              done\n"
@@ -1635,7 +1722,11 @@ mod tests {
         assert!(
             matches!(noisy.ask(&["branch"]), Err(GitError::Io(why)) if why.contains("startup file"))
         );
-        assert!(matches!(noisy.ask(&["branch"]), Err(GitError::Io(why)) if why == CLOSED));
+        // Every later read says the same, never "no".
+        assert!(
+            matches!(noisy.ask(&["branch"]), Err(GitError::Io(why)) if why.contains("startup file"))
+        );
+        assert!(matches!(noisy.alive(), Err(GitError::Io(why)) if why.contains("startup file")));
         // A missing directory is the shell's failure, never a "no".
         let gone = over("~/not here", "").ask(&["branch"]);
         assert!(
@@ -1645,7 +1736,11 @@ mod tests {
         // An answer past the cap ends the link.
         let mut big = over("~", "");
         assert_eq!(big.ask(&["big"]), Err(GitError::TooLarge));
-        assert!(matches!(big.ask(&["branch"]), Err(GitError::Io(why)) if why == CLOSED));
+        assert_eq!(
+            big.ask(&["branch"]),
+            Err(GitError::TooLarge),
+            "and says so again"
+        );
         // The shell dies between two requests: the next read is its
         // failure, with what it printed, not an answer.
         let mut dying = over("~", "exec 3>&2\n");
@@ -1656,5 +1751,27 @@ mod tests {
             matches!(&dead, Err(GitError::Failed(why)) if why.contains("went away")),
             "{dead:?}"
         );
+    }
+
+    /// A stream lifts its link's deadline: the reads before it are bounded,
+    /// the stream is not. Skips without `sh`.
+    #[test]
+    fn a_lifted_deadline_lets_the_child_run_on() {
+        let sleeper = || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 1"]);
+            piped(cmd)
+        };
+        if Command::new("sh").args(["-c", "true"]).status().is_err() {
+            eprintln!("skipped: no sh");
+            return;
+        }
+        let never = flag(false);
+        let short = Some(Duration::from_millis(200));
+        let (_, _out, exit) = start(sleeper(), false, &never, short, false).unwrap();
+        assert_eq!(exit.finish(), Err(GitError::TimedOut));
+        let (_, _out, exit) = start(sleeper(), false, &never, short, false).unwrap();
+        exit.lift.store(true, Ordering::Relaxed);
+        assert_eq!(exit.finish(), Ok(()));
     }
 }

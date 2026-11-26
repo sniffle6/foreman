@@ -132,23 +132,30 @@ fn head_and_upstream(reads: &mut git::Reads) -> (Option<String>, Option<String>)
 }
 
 /// `not_repo`: what to say when git says this is no repository and prints
-/// nothing to say it with (a Remote's reads drop git's stderr).
+/// nothing to say it with. Otherwise git's own text, so no repository, no
+/// git there and a refused directory (`safe.directory`) read apart.
 pub(super) fn resolve(
     reads: &mut git::Reads,
     scope: Scope,
     not_repo: &str,
 ) -> Result<Resolved, String> {
-    text(reads, &["rev-parse", "--git-dir"]).map_err(|e| match e {
-        git::GitError::Failed(s) if s.is_empty() => not_repo.to_string(),
-        e => e.to_string(),
-    })?;
+    reads
+        .check(&["rev-parse", "--git-dir"])
+        .map_err(|e| match e {
+            git::GitError::Failed(s) if s.is_empty() => not_repo.to_string(),
+            e => e.to_string(),
+        })?;
     let scope = match scope {
         Scope::Branch(r) if !exists(reads, &r) => Scope::Current,
         scope => scope,
     };
     let (head, upstream) = head_and_upstream(reads);
+    let has_head = exists(reads, "HEAD");
+    // Those reads may fail as answers ("no such branch"); a link that died
+    // under them must not pass for one (an unborn HEAD, say).
+    reads.alive().map_err(|e| e.to_string())?;
     Ok(Resolved {
-        revisions: revisions(&scope, exists(reads, "HEAD"), upstream.as_deref()),
+        revisions: revisions(&scope, has_head, upstream.as_deref()),
         label: label(&scope, head.as_deref()),
         scope,
     })
@@ -166,6 +173,7 @@ pub(super) fn branches(reads: &mut git::Reads) -> Result<Branches, String> {
     )
     .map_err(|e| e.to_string())?;
     let (head, upstream) = head_and_upstream(reads);
+    reads.alive().map_err(|e| e.to_string())?;
     Ok(group(&refs, head, upstream))
 }
 
@@ -240,6 +248,7 @@ pub(super) fn read_fingerprint(
 ) -> Result<Fingerprint, String> {
     let refs = text(reads, &["for-each-ref", FOR_EACH_REF]).map_err(|e| e.to_string())?;
     let head = text(reads, &["rev-parse", "-q", "--verify", "HEAD"]).ok();
+    reads.alive().map_err(|e| e.to_string())?;
     Ok(fingerprint(&refs, head.as_deref(), scope))
 }
 

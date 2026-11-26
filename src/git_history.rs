@@ -15,7 +15,7 @@ pub(crate) mod watch;
 pub use changes::ChangesView;
 pub use diff_view::{DiffTarget, DiffView, Stage};
 pub(crate) use git::Site;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -406,6 +406,21 @@ struct Page {
     /// What the stream was read from, taken before `git log` started; set
     /// on the first page. `None` if Git couldn't say (no pill then).
     fingerprint: Option<scope::Fingerprint>,
+    /// A Remote's refs moved while its link was released: the rest cannot
+    /// be stitched onto these rows, so read again from the top.
+    moved: bool,
+}
+impl Page {
+    fn failed(error: String, end: bool) -> Self {
+        Self {
+            rows: Vec::new(),
+            end,
+            error: Some(error),
+            resolved: None,
+            fingerprint: None,
+            moved: false,
+        }
+    }
 }
 struct Stream {
     next: mpsc::SyncSender<()>,
@@ -417,6 +432,12 @@ impl Drop for Stream {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+
+/// How long a Remote History read keeps its ssh (and `git log` there)
+/// waiting for the next page before it lets go. Nothing is left running on
+/// the Remote for a window left open; a later scroll reads on in one ssh.
+const REMOTE_IDLE: Duration = Duration::from_secs(60);
+
 impl Stream {
     fn start(site: Site, scope: scope::Scope, ctx: egui::Context) -> Self {
         let (next, requests) = mpsc::sync_channel(1);
@@ -424,17 +445,14 @@ impl Stream {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let reads = git::Reads::streaming(&site, &stop, scope::TIMEOUT);
             let not_repo = not_a_repository(&site);
-            let result = stream_history(reads, scope, &not_repo, &requests, &tx, &stop, &ctx);
+            let idle = matches!(site, Site::Remote { .. }).then_some(REMOTE_IDLE);
+            let mut open = || git::Reads::streaming(&site, &stop, scope::TIMEOUT);
+            let result = stream_history(
+                &mut open, idle, scope, &not_repo, &requests, &tx, &stop, &ctx,
+            );
             if let Err(error) = result {
-                let _ = tx.send(Page {
-                    rows: Vec::new(),
-                    end: true,
-                    error: Some(error),
-                    resolved: None,
-                    fingerprint: None,
-                });
+                let _ = tx.send(Page::failed(error, true));
                 ctx.request_repaint();
             }
         });
@@ -446,8 +464,7 @@ impl Stream {
     }
 }
 
-/// What History says where git finds no repository and says nothing (a
-/// Remote's reads carry no stderr before the log).
+/// What History says where git finds no repository and says nothing.
 fn not_a_repository(site: &Site) -> String {
     match site {
         Site::Local(_) => "Not a Git repository".into(),
@@ -455,37 +472,9 @@ fn not_a_repository(site: &Site) -> String {
     }
 }
 
-/// Worker-only: resolve the scope, fingerprint it, then stream `git log` a
-/// page per request. All of it over `reads`, so a Remote pays one ssh for
-/// the whole refresh, later pages included: they are read from the same
-/// log as the timeline scrolls, never asked for again.
-fn stream_history(
-    mut reads: git::Reads,
-    scope: scope::Scope,
-    not_repo: &str,
-    requests: &mpsc::Receiver<()>,
-    tx: &mpsc::SyncSender<Page>,
-    cancel: &Arc<AtomicBool>,
-    ctx: &egui::Context,
-) -> Result<(), String> {
-    let resolved = scope::resolve(&mut reads, scope, not_repo)?;
-    // Before `git log`: refs that move after this are caught by the next
-    // watch event, never lost.
-    let mut fingerprint = scope::read_fingerprint(&mut reads, &resolved.scope).ok();
-    if resolved.revisions.is_empty() {
-        // An unborn HEAD: nothing to walk, and `git log` would fail on it.
-        let _ = tx.send(Page {
-            rows: Vec::new(),
-            end: true,
-            error: None,
-            resolved: Some(resolved),
-            fingerprint,
-        });
-        ctx.request_repaint();
-        return Ok(());
-    }
-    let revisions = resolved.revisions.clone();
-    let mut args = vec![
+/// The `git log` a History read streams, after `skip` commits.
+fn log_args(revisions: &[String], skip: usize) -> Vec<String> {
+    let mut args: Vec<String> = [
         "log",
         // Children before parents, otherwise newest commit first — lines of
         // history interleave by time, as other Git graph clients show them.
@@ -497,40 +486,190 @@ fn stream_history(
         "--no-show-signature",
         "-z",
         "--format=%H%x00%P%x00%D%x00%an%x00%ct%x00%s",
-    ];
-    args.extend(revisions.iter().map(String::as_str));
-    args.push("--");
-    let (mut reader, exit) = reads.stream(&args).map_err(|e| e.to_string())?;
+    ]
+    .map(String::from)
+    .into();
+    if skip > 0 {
+        args.push(format!("--skip={skip}"));
+    }
+    args.extend(revisions.iter().cloned());
+    args.push("--".into());
+    args
+}
+
+type Log = (BufReader<std::process::ChildStdout>, git::Exit);
+
+/// A released Remote read, opened again after the `read` commits it had:
+/// `Ok(None)` when the scope's refs moved meanwhile (`first` is the
+/// fingerprint the rows were read under), so the rest is another history.
+fn reopen<'c>(
+    open: &mut dyn FnMut() -> git::Reads<'c>,
+    scope: &scope::Scope,
+    first: Option<u64>,
+    revisions: &[String],
+    read: usize,
+) -> Result<Option<Log>, String> {
+    let mut reads = open();
+    let now = scope::read_fingerprint(&mut reads, scope)?;
+    if first != Some(now.hash) {
+        return Ok(None);
+    }
+    let args = log_args(revisions, read);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    reads.stream(&args).map(Some).map_err(|e| e.to_string())
+}
+
+/// Worker-only: resolve the scope, fingerprint it, then stream `git log` a
+/// page per request, all over one link from `open`: a Remote pays one ssh
+/// for the whole refresh, later pages included.
+///
+/// `idle` is a Remote's: after that long with no page asked for, the link
+/// is let go (its ssh killed, so nothing waits on the Remote) and the
+/// layout so far is kept; the next request opens a new link that goes on
+/// after the commits already read (`--skip`), or says the refs moved. A
+/// failure past the first page is reported the same resumable way, so the
+/// rows stay and a Retry reads on. Locally the stream is held as before.
+#[allow(clippy::too_many_arguments)]
+fn stream_history<'c>(
+    open: &mut dyn FnMut() -> git::Reads<'c>,
+    idle: Option<Duration>,
+    scope: scope::Scope,
+    not_repo: &str,
+    requests: &mpsc::Receiver<()>,
+    tx: &mpsc::SyncSender<Page>,
+    cancel: &Arc<AtomicBool>,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    let mut reads = open();
+    let resolved = scope::resolve(&mut reads, scope, not_repo)?;
+    // Before `git log`: refs that move after this are caught by the next
+    // watch event, never lost.
+    let mut fingerprint = scope::read_fingerprint(&mut reads, &resolved.scope).ok();
+    // A link that died is not "Git couldn't say".
+    reads.alive().map_err(|e| e.to_string())?;
+    if resolved.revisions.is_empty() {
+        // An unborn HEAD: nothing to walk, and `git log` would fail on it.
+        let _ = tx.send(Page {
+            rows: Vec::new(),
+            end: true,
+            error: None,
+            resolved: Some(resolved),
+            fingerprint,
+            moved: false,
+        });
+        ctx.request_repaint();
+        return Ok(());
+    }
+    let revisions = resolved.revisions.clone();
+    let walked = resolved.scope.clone();
+    let first = fingerprint.as_ref().map(|f| f.hash);
+    let args = log_args(&revisions, 0);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut log: Option<Log> = Some(reads.stream(&args).map_err(|e| e.to_string())?);
     let mut resolved = Some(resolved);
-    let mut exit = Some(exit);
+    // Commits read from git so far: where a reopened log goes on from.
+    let mut read = 0;
+    // Locally the verdict waits for the end page, as it always has; a
+    // Remote's is taken at EOF, so a dead link is never taken for the end.
+    let mut verdict: Option<Result<(), git::GitError>> = None;
     let mut graph = Graph::default();
     // Rows `Graph::finish` laid out at EOF that did not fit the page.
     let mut tail = std::collections::VecDeque::new();
     let mut eof = false;
+    let release = |log: &mut Option<Log>| {
+        if let Some((reader, exit)) = log.take() {
+            drop(reader);
+            exit.end();
+        }
+    };
     let result = (|| {
-        while requests.recv().is_ok() {
-            if cancel.load(Ordering::Relaxed) {
+        loop {
+            let asked = match idle {
+                Some(wait) if log.is_some() => match requests.recv_timeout(wait) {
+                    Ok(()) => true,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        release(&mut log);
+                        requests.recv().is_ok()
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => false,
+                },
+                _ => requests.recv().is_ok(),
+            };
+            if !asked || cancel.load(Ordering::Relaxed) {
                 break;
             }
+            if log.is_none() && !eof {
+                match reopen(open, &walked, first, &revisions, read) {
+                    Ok(Some(again)) => log = Some(again),
+                    Ok(None) => {
+                        let _ = tx.send(Page {
+                            moved: true,
+                            error: None,
+                            ..Page::failed(String::new(), false)
+                        });
+                        ctx.request_repaint();
+                        break;
+                    }
+                    Err(error) => {
+                        if tx.send(Page::failed(error, false)).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                        continue;
+                    }
+                }
+            }
             let mut rows = Vec::with_capacity(BATCH);
+            let mut failed = None;
             while rows.len() < BATCH {
                 if let Some(row) = tail.pop_front() {
                     rows.push(row);
-                } else if eof {
-                    break;
-                } else {
-                    match read_commit(&mut reader)? {
-                        Some(commit) => rows.extend(graph.feed(commit)),
-                        None => {
-                            eof = true;
-                            tail.extend(graph.finish());
+                    continue;
+                }
+                let Some((reader, _)) = &mut log else { break };
+                match read_commit(reader) {
+                    Ok(Some(commit)) => {
+                        read += 1;
+                        rows.extend(graph.feed(commit));
+                    }
+                    Ok(None) if idle.is_some() => {
+                        let (_, exit) = log.take().expect("open");
+                        match exit.finish() {
+                            Ok(()) => {
+                                eof = true;
+                                verdict = Some(Ok(()));
+                                tail.extend(graph.finish());
+                            }
+                            Err(e) => {
+                                failed = Some(e.to_string());
+                                break;
+                            }
                         }
+                    }
+                    Ok(None) => {
+                        let (_, exit) = log.take().expect("open");
+                        eof = true;
+                        verdict = Some(exit.finish());
+                        tail.extend(graph.finish());
+                    }
+                    Err(text) => {
+                        // The real reason first: a dead link or git's own text.
+                        let (_, exit) = log.take().expect("open");
+                        let error = match exit.finish_within(Duration::from_secs(2)) {
+                            Err(e) => e.to_string(),
+                            Ok(()) => text,
+                        };
+                        if idle.is_none() {
+                            return Err(error);
+                        }
+                        failed = Some(error);
+                        break;
                     }
                 }
             }
             let end = eof && tail.is_empty();
             let error = if end {
-                match exit.take().expect("the stream ends once").finish() {
+                match verdict.take().unwrap_or(Ok(())) {
                     Ok(()) => None,
                     Err(git::GitError::Failed(stderr)) if stderr.is_empty() => {
                         Some("Git history could not be read".into())
@@ -538,7 +677,7 @@ fn stream_history(
                     Err(e) => Some(e.to_string()),
                 }
             } else {
-                None
+                failed
             };
             if tx
                 .send(Page {
@@ -547,6 +686,7 @@ fn stream_history(
                     error,
                     resolved: resolved.take(),
                     fingerprint: fingerprint.take(),
+                    moved: false,
                 })
                 .is_err()
             {
@@ -559,6 +699,7 @@ fn stream_history(
         }
         Ok(())
     })();
+    release(&mut log);
     cancel.store(true, Ordering::Relaxed);
     result
 }
@@ -683,8 +824,11 @@ pub struct HistoryView {
     /// Nothing can be read at this Site (no directory, a Windows Remote):
     /// no ssh starts and there is no Retry.
     stuck: bool,
-    /// The stream's first page is on its way: the strip shows a spinner.
+    /// The stream's first page is on its way: the strip shows a spinner
+    /// (Local only; a Remote keeps Refresh usable).
     reading: bool,
+    /// The next read is the silent re-read at the top: no spinner, as before.
+    quiet: bool,
     stream: Option<Stream>,
     pages: Vec<Vec<Row>>,
     count: usize,
@@ -780,6 +924,7 @@ impl HistoryView {
             due: false,
             stuck: false,
             reading: false,
+            quiet: false,
             stream: None,
             pages: Vec::new(),
             count: 0,
@@ -893,9 +1038,11 @@ impl HistoryView {
         self.drop_stale();
         self.label = None;
     }
+    /// Ask the worker for the next page. Not after a failure: Retry asks.
     fn request(&mut self) {
         if !self.pending
             && !self.end
+            && self.error.is_none()
             && let Some(stream) = &self.stream
         {
             if stream.next.try_send(()).is_ok() {
@@ -924,12 +1071,18 @@ impl HistoryView {
                 // fingerprint the stream is about to take.
                 self.refs_seen = refs_gen;
                 self.stream = Some(Stream::start(site.clone(), self.scope.clone(), ctx.clone()));
-                self.reading = true;
+                self.reading = !std::mem::take(&mut self.quiet);
                 self.request();
             }
         }
         if let Some(stream) = &self.stream {
             match stream.pages.try_recv() {
+                Ok(page) if page.moved => {
+                    // Refs moved while a Remote's link was let go: the rest
+                    // is another history, so read it again from the top.
+                    self.restart(ctx, self.scope.clone(), true);
+                    return;
+                }
                 Ok(page) => {
                     self.drop_stale();
                     self.reading = false;
@@ -945,9 +1098,7 @@ impl HistoryView {
                         self.fingerprint = page.fingerprint;
                     }
                     self.count += page.rows.len();
-                    if !page.rows.is_empty() {
-                        self.pages.push(page.rows);
-                    }
+                    self.join(page.rows);
                 }
                 Err(mpsc::TryRecvError::Disconnected) if !self.end => {
                     self.drop_stale();
@@ -967,6 +1118,24 @@ impl HistoryView {
         }
         self.poll_refs(ctx, refs_gen, refocused);
     }
+    /// Add a page's rows. Every page but the last holds `BATCH` rows (rows
+    /// are found at `pages[i / BATCH]`), and a page cut short by a failure
+    /// does not, so rows are poured into the last page until it is full.
+    fn join(&mut self, rows: Vec<Row>) {
+        if rows.is_empty() {
+            return;
+        }
+        if self.pages.last().is_none_or(|p| p.len() == BATCH) && rows.len() == BATCH {
+            self.pages.push(rows);
+            return;
+        }
+        for row in rows {
+            if self.pages.last().is_none_or(|p| p.len() == BATCH) {
+                self.pages.push(Vec::with_capacity(BATCH));
+            }
+            self.pages.last_mut().expect("just pushed").push(row);
+        }
+    }
     /// Refs moved while shown: re-fingerprint on a worker, and offer the
     /// pill if the timeline is stale. At the top of the timeline there is
     /// nothing to lose, so it just re-reads (JetBrains follows the top the
@@ -978,6 +1147,7 @@ impl HistoryView {
             match check.result.try_recv() {
                 Ok(Some(_)) if self.scroll_y <= 0.5 => {
                     self.restart(ctx, self.scope.clone(), true);
+                    self.quiet = true;
                     return;
                 }
                 Ok(changed) => self.pill = changed,
@@ -986,17 +1156,21 @@ impl HistoryView {
             }
             self.check = None;
         }
+        // An idle agent's ask waits here until it can run, then runs once.
         let due = match refs_gen {
             Some(generation) => self.refs_seen != Some(generation),
-            None => refocused,
+            None => refocused || self.due,
         };
-        // A Remote read that failed (unreachable, say) is read again, as
-        // Git Changes reads again on focus; it has no fingerprint to check.
-        if due && self.remote().is_some() && self.end && self.error.is_some() && !self.stuck {
+        // A Remote read that failed with nothing shown (unreachable, say) is
+        // read again, as Git Changes reads again on focus; it has no
+        // fingerprint to check.
+        if due && self.remote().is_some() && self.count == 0 && self.error.is_some() && !self.stuck
+        {
             self.restart(ctx, self.scope.clone(), false);
             return;
         }
         if due && let (Some(old), Some(site)) = (&self.fingerprint, &self.site) {
+            self.due = false;
             if refs_gen.is_some() {
                 self.refs_seen = refs_gen;
             }
@@ -1183,7 +1357,9 @@ impl HistoryView {
             false if self.follow.down() => refresh_hint(true),
             false => "Read the history again. It also updates when refs move.",
         };
-        let reading = self.reading || (on_remote && self.check.is_some());
+        // A Remote's read can hang on a live link: its Refresh stays a
+        // button (the header's spinner shows the read).
+        let reading = self.reading && !on_remote;
         let bar = strip::Strip {
             name,
             dir: &dir,
@@ -1222,9 +1398,7 @@ impl HistoryView {
         clicked.refresh
     }
     pub fn show(&mut self, ui: &mut egui::Ui, rect: egui::Rect, active: bool, base: egui::Id) {
-        // An idle agent on the Remote shown asks what a refocus asks.
-        let settled = std::mem::take(&mut self.due);
-        let refocused = active && !self.was_active || settled;
+        let refocused = active && !self.was_active;
         self.was_active = active;
         self.poll(ui.ctx(), refocused);
         let th = crate::theme::live(ui.ctx());
@@ -1287,7 +1461,7 @@ impl HistoryView {
                 ))
                 .color(th.dim),
             );
-            if self.pending {
+            if self.pending || (on_remote && self.check.is_some()) {
                 ui.spinner();
             }
             if let Some(n) = self.pill {
@@ -1316,9 +1490,13 @@ impl HistoryView {
             self.restart(child.ctx(), scope, true);
             return;
         }
-        // On a Remote: the text as ssh or git printed it, to copy, and Retry.
-        // Nothing of an earlier timeline stays under it.
-        if on_remote && let Some(error) = &self.error {
+        // On a Remote with nothing read: the text as ssh or git printed it,
+        // to copy, and Retry. A failure after rows keeps them, and says so
+        // at the end of the list.
+        if on_remote
+            && self.count == 0
+            && let Some(error) = &self.error
+        {
             child.add(
                 egui::Label::new(egui::RichText::new(error.as_str()).color(th.text))
                     .wrap()
@@ -1336,7 +1514,8 @@ impl HistoryView {
             }
             return;
         }
-        if let Some(error) = &self.error {
+        let late = on_remote && self.error.is_some();
+        if !late && let Some(error) = &self.error {
             child.colored_label(th.dim, error);
         }
         if self.end && self.count == 0 && self.error.is_none() {
@@ -1414,10 +1593,15 @@ impl HistoryView {
         if let Some(y) = rescroll {
             area = area.vertical_scroll_offset(y);
         }
-        let out = area.show_rows(&mut child, row_h, self.count, |ui, range| {
+        // A Remote page that failed after rows: one more row, the error and
+        // Retry, which reads on from where the list stopped.
+        let mut retry_late = false;
+        let shown = self.count + usize::from(late);
+        let out = area.show_rows(&mut child, row_h, shown, |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let target = range
                 .clone()
+                .filter(|&i| i < self.count)
                 .map(|i| self.pages[i / BATCH][i % BATCH].width)
                 .max()
                 .unwrap_or(1) as f32;
@@ -1440,6 +1624,36 @@ impl HistoryView {
                 self.drawn = range.clone();
             }
             for i in range {
+                if i == self.count {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::hover());
+                    let left = r.left().max(ui.clip_rect().left()) + 6.0 * s;
+                    let button = egui::Rect::from_min_size(
+                        egui::pos2(left, r.top() + 3.0 * s),
+                        egui::vec2(56.0 * s, row_h - 6.0 * s),
+                    );
+                    retry_late |= ui
+                        .put(button, egui::Button::new("Retry"))
+                        .on_hover_text("Read on from here on the Remote")
+                        .clicked();
+                    let error = self.error.as_deref().unwrap_or_default();
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        error.into(),
+                        font.clone(),
+                        th.text,
+                    );
+                    let room = r.right().min(ui.clip_rect().right()) - button.right() - 12.0 * s;
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+                    let galley = ui.painter().layout_job(job);
+                    let at = egui::pos2(
+                        button.right() + 8.0 * s,
+                        r.center().y - galley.size().y / 2.0,
+                    );
+                    ui.painter().galley(at, galley, th.text);
+                    ui.interact(r, ui.id().with("late-error"), egui::Sense::hover())
+                        .on_hover_text(error);
+                    continue;
+                }
                 let row = &self.pages[i / BATCH][i % BATCH];
                 let (r, response) =
                     ui.allocate_exact_size(egui::vec2(total_w, row_h), egui::Sense::click());
@@ -1590,6 +1804,9 @@ impl HistoryView {
             }
         });
         self.scroll_y = out.state.offset.y;
+        if retry_late {
+            self.error = None;
+        }
         if last + 64 >= self.count {
             self.request();
         }
@@ -3140,6 +3357,16 @@ mod tests {
         leaf: &str,
         log: &std::path::Path,
     ) -> Option<std::process::Command> {
+        let fake = "git() { printf '%s\\n' \"$*\" >> \"$GITLOG\"; command git \"$@\"; }\n";
+        dialogue_over_sh_with(home, leaf, log, fake)
+    }
+    /// [`dialogue_over_sh`] with `fake` defining the `git` it runs.
+    fn dialogue_over_sh_with(
+        home: &std::path::Path,
+        leaf: &str,
+        log: &std::path::Path,
+        fake: &str,
+    ) -> Option<std::process::Command> {
         let have_sh = std::process::Command::new("sh")
             .args(["-c", "true"])
             .status()
@@ -3154,7 +3381,6 @@ mod tests {
         assert_eq!(script.matches(exec).count(), 1);
         // A shell function cannot be exec'd: run it, then leave as exec would.
         let script = script.replace(exec, "git --no-pager \"$@\" </dev/null; exit $?; fi");
-        let fake = "git() { printf '%s\\n' \"$*\" >> \"$GITLOG\"; command git \"$@\"; }\n";
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", &crate::remote::posix_line(&format!("{fake}{script}"))])
             .env("HOME", home.to_string_lossy().replace('\\', "/"))
@@ -3162,39 +3388,56 @@ mod tests {
         Some(cmd)
     }
 
+    /// A link for [`read_through`]: a new [`dialogue_over_sh`] process each
+    /// time the read opens one.
+    type Links = Box<dyn FnMut() -> std::process::Command + Send>;
+
+    /// [`dialogue_over_sh`] as a [`Links`]; `None` without `sh`.
+    fn links(home: &std::path::Path, leaf: &str, log: &std::path::Path) -> Option<Links> {
+        dialogue_over_sh(home, leaf, log)?;
+        let (home, leaf, log) = (home.to_path_buf(), leaf.to_owned(), log.to_path_buf());
+        Some(Box::new(move || {
+            dialogue_over_sh(&home, &leaf, &log).expect("sh was there")
+        }))
+    }
+
     /// A whole History read, every page asked for in turn as scrolling asks:
-    /// each row as (hash, lane, width, refs), or the read's error. `link`:
-    /// over that one process as a Remote reads; `None`: at `site`.
+    /// each row as (hash, lane, width, refs), or the read's error (`moved`
+    /// when the refs moved across a released link). `link`: over those
+    /// processes as a Remote reads, let go after `idle`; `None`: at `site`.
+    /// `between(k)` runs after page `k` before the next is asked for.
     fn read_through(
-        link: Option<std::process::Command>,
+        link: Option<Links>,
         site: Site,
         scope: scope::Scope,
+        idle: Option<Duration>,
+        mut between: impl FnMut(usize),
     ) -> Result<Vec<(String, usize, usize, String)>, String> {
         let (next, requests) = mpsc::sync_channel(1);
         let (tx, pages) = mpsc::sync_channel(1);
         let not_repo = not_a_repository(&site);
         std::thread::spawn(move || {
             let stop = Arc::new(AtomicBool::new(false));
-            let reads = match link {
-                Some(cmd) => git::Reads::streaming_over(cmd, &stop, scope::TIMEOUT),
+            let mut link = link;
+            let mut open = || match &mut link {
+                Some(make) => git::Reads::streaming_over(make(), &stop, scope::TIMEOUT),
                 None => git::Reads::streaming(&site, &stop, scope::TIMEOUT),
             };
             let ctx = egui::Context::default();
-            if let Err(error) = stream_history(reads, scope, &not_repo, &requests, &tx, &stop, &ctx)
-            {
-                let _ = tx.send(Page {
-                    rows: Vec::new(),
-                    end: true,
-                    error: Some(error),
-                    resolved: None,
-                    fingerprint: None,
-                });
+            let result = stream_history(
+                &mut open, idle, scope, &not_repo, &requests, &tx, &stop, &ctx,
+            );
+            if let Err(error) = result {
+                let _ = tx.send(Page::failed(error, true));
             }
         });
         let mut rows = Vec::new();
-        loop {
+        for k in 0.. {
             next.send(()).unwrap();
             let page = pages.recv_timeout(BACKGROUND_DEADLINE).unwrap();
+            if page.moved {
+                return Err("moved".into());
+            }
             if let Some(error) = page.error {
                 return Err(error);
             }
@@ -3204,9 +3447,46 @@ mod tests {
                     .map(|r| (r.commit.hash, r.lane, r.width, r.commit.refs)),
             );
             if page.end {
-                return Ok(rows);
+                break;
             }
+            between(k);
         }
+        Ok(rows)
+    }
+
+    /// `n` commits on main, a card branch forking from the 11th, and a tag.
+    fn history(n: usize) -> tempfile::TempDir {
+        use std::io::Write;
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        git(dir, &["config", "user.name", "History Test"]);
+        git(dir, &["config", "user.email", "history@example.test"]);
+        let mut import = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["fast-import", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = import.stdin.take().unwrap();
+        for i in 0..n {
+            writeln!(input, "commit refs/heads/main\nmark :{}\ncommitter Test <test@example.test> {} +0000\ndata 7\nCommit!\n", i + 1, 1_700_000_000 + i).unwrap();
+        }
+        writeln!(input, "commit refs/heads/card/x\ncommitter Test <test@example.test> 1800000000 +0000\ndata 5\nCard!\nfrom :11\n").unwrap();
+        drop(input);
+        assert!(import.wait().unwrap().success());
+        git(dir, &["reset", "-q", "--hard", "main"]);
+        git(dir, &["tag", "v1", "main~3"]);
+        repo
+    }
+
+    /// The commands a [`dialogue_over_sh`] link ran, `--no-pager` dropped.
+    fn ran(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim_start_matches("--no-pager ").to_owned())
+            .collect()
     }
 
     /// A History refresh on a Remote is one link: the scope's reads, the
@@ -3216,51 +3496,28 @@ mod tests {
     /// ssh; skips when there is none.
     #[test]
     fn history_reads_over_one_link_exactly_as_it_reads_locally() {
-        use std::io::Write;
-        let repo = tempfile::tempdir().unwrap();
+        // Two pages of it.
+        let repo = history(BATCH + 19);
         let dir = repo.path();
-        git(dir, &["init", "-b", "main"]);
-        // Two pages of history, a card branch forking deep in the first.
-        let mut import = std::process::Command::new("git")
-            .current_dir(dir)
-            .args(["fast-import", "--quiet"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut input = import.stdin.take().unwrap();
-        for i in 0..BATCH + 19 {
-            writeln!(input, "commit refs/heads/main\nmark :{}\ncommitter Test <test@example.test> {} +0000\ndata 7\nCommit!\n", i + 1, 1_700_000_000 + i).unwrap();
-        }
-        writeln!(input, "commit refs/heads/card/x\ncommitter Test <test@example.test> 1800000000 +0000\ndata 5\nCard!\nfrom :11\n").unwrap();
-        drop(input);
-        assert!(import.wait().unwrap().success());
-        git(dir, &["reset", "-q", "--hard", "main"]);
-        git(dir, &["tag", "v1", "main~3"]);
         let home = dir.parent().unwrap();
         let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
         let logs = tempfile::tempdir().unwrap();
         let log = logs.path().join("git.log");
         let local = Site::Local(dir.to_path_buf());
-        let ran = || -> Vec<String> {
-            std::fs::read_to_string(&log)
-                .unwrap_or_default()
-                .lines()
-                .map(|l| l.trim_start_matches("--no-pager ").to_owned())
-                .collect()
-        };
         // Current walks main alone; All takes the card too.
         for (scope, rows) in [
             (scope::Scope::Current, BATCH + 19),
             (scope::Scope::All, BATCH + 20),
         ] {
-            let Some(link) = dialogue_over_sh(home, &leaf, &log) else {
+            let Some(link) = links(home, &leaf, &log) else {
                 return;
             };
-            let there = read_through(Some(link), local.clone(), scope.clone()).unwrap();
-            let here = read_through(None, local.clone(), scope.clone()).unwrap();
-            assert_eq!(there.len(), rows, "{scope:?}");
+            let idle = Some(REMOTE_IDLE);
+            let there = read_through(Some(link), local.clone(), scope.clone(), idle, |_| {});
+            let here = read_through(None, local.clone(), scope.clone(), None, |_| {});
+            assert_eq!(there.as_ref().map(Vec::len), Ok(rows), "{scope:?}");
             assert_eq!(there, here, "{scope:?}");
-            let ran = ran();
+            let ran = ran(&log);
             // Every read of the refresh went over the one process.
             assert_eq!(ran.first().map(String::as_str), Some("rev-parse --git-dir"));
             assert!(ran.last().unwrap().starts_with("log "), "{ran:?}");
@@ -3284,21 +3541,68 @@ mod tests {
         let walks = ["HEAD".to_owned(), "--branches".to_owned()];
         assert_eq!(scope::new_commits(&mut reads, &walks, &old.tips), Some(1));
         drop(reads);
-        assert_eq!(ran().len(), 3, "{:?}", ran());
-        // No repository there: the Remote's own words, with its directory.
-        std::fs::create_dir(home.join(format!("{leaf}-plain"))).unwrap();
-        let Some(link) = dialogue_over_sh(home, &format!("{leaf}-plain"), &log) else {
+        assert_eq!(ran(&log).len(), 3, "{:?}", ran(&log));
+        // No repository there: git's own words, not a guess.
+        let plain = format!("{leaf}-plain");
+        std::fs::create_dir(home.join(&plain)).unwrap();
+        let Some(link) = links(home, &plain, &log) else {
             return;
         };
-        let on_box = Site::Remote {
-            remote: "box".into(),
-            dir: "~/app".into(),
+        let error = read_through(
+            Some(link),
+            on_box("~/app"),
+            scope::Scope::Current,
+            Some(REMOTE_IDLE),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("not a git repository"), "{error}");
+        let _ = std::fs::remove_dir(home.join(&plain));
+    }
+
+    /// A Remote read left waiting lets its link go and keeps its layout: the
+    /// next page opens one more link that goes on after the commits read
+    /// (`--skip`), and the rows before and after the gap are exactly one
+    /// unbroken read's. If the refs moved in the gap, it says so instead of
+    /// stitching two histories. Real `sh` for ssh; skips without one.
+    #[test]
+    fn an_idle_remote_read_lets_its_link_go_and_reads_on_after_it() {
+        // Long enough that the first page's lookahead stops short of the end.
+        let repo = history(4 * BATCH);
+        let dir = repo.path();
+        let home = dir.parent().unwrap();
+        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("git.log");
+        let local = Site::Local(dir.to_path_buf());
+        let idle = Some(Duration::from_millis(100));
+        let gap = |_| std::thread::sleep(Duration::from_millis(300));
+        for scope in [scope::Scope::Current, scope::Scope::All] {
+            let Some(link) = links(home, &leaf, &log) else {
+                return;
+            };
+            let there = read_through(Some(link), local.clone(), scope.clone(), idle, gap);
+            let here = read_through(None, local.clone(), scope.clone(), None, |_| {});
+            assert_eq!(there, here, "{scope:?}");
+            // The log holds the second link's commands: a fingerprint, then
+            // the log again past what the first one read.
+            let ran = ran(&log);
+            assert_eq!(ran.len(), 3, "{ran:?}");
+            assert!(ran[0].starts_with("for-each-ref "), "{ran:?}");
+            assert!(
+                ran[2].starts_with("log ") && ran[2].contains(" --skip="),
+                "{ran:?}"
+            );
+        }
+        // Refs move in the gap: read again from the top.
+        let Some(link) = links(home, &leaf, &log) else {
+            return;
         };
-        assert_eq!(
-            read_through(Some(link), on_box, scope::Scope::Current),
-            Err("Not a Git repository on box: ~/app".into())
-        );
-        let _ = std::fs::remove_dir(home.join(format!("{leaf}-plain")));
+        let moved = read_through(Some(link), local, scope::Scope::Current, idle, |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            git(dir, &["commit", "--allow-empty", "-q", "-m", "in the gap"]);
+        });
+        assert_eq!(moved, Err("moved".into()));
     }
 
     fn on_box(dir: &str) -> Site {
@@ -3479,7 +3783,8 @@ mod tests {
             "{:?}",
             view.error
         );
-        // A read in flight shows as the strip's spinner, not its Refresh.
+        // A read in flight on a Remote keeps Refresh a button: the read
+        // may hang on a live link, and Refresh is the way out.
         view.follow(on_box("~/app"));
         let (next, _requests) = mpsc::sync_channel(1);
         let (_pages_tx, pages) = mpsc::sync_channel(1);
@@ -3490,12 +3795,224 @@ mod tests {
         });
         view.reading = true;
         show(&mut view, true);
-        assert_eq!(view.refresh_btn, egui::Rect::NOTHING, "a spinner");
+        assert_ne!(
+            view.refresh_btn,
+            egui::Rect::NOTHING,
+            "Refresh, not a spinner"
+        );
         // Back to Local reads its timeline again.
         view.follow(Site::Local(dir.to_path_buf()));
         show(&mut view, true);
         settle(&mut view);
         assert_eq!((view.count, view.error.as_deref()), (2, None));
         assert!(!view.stuck);
+    }
+
+    /// A stream whose pages and requests the test holds.
+    fn fake_stream(view: &mut HistoryView) -> (mpsc::Receiver<()>, mpsc::SyncSender<Page>) {
+        let (next, requests) = mpsc::sync_channel(8);
+        let (tx, pages) = mpsc::sync_channel(8);
+        view.stream = Some(Stream {
+            next,
+            pages,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        (requests, tx)
+    }
+
+    fn page(rows: Vec<Row>, error: Option<&str>) -> Page {
+        Page {
+            rows,
+            end: false,
+            error: error.map(str::to_owned),
+            resolved: None,
+            fingerprint: None,
+            moved: false,
+        }
+    }
+
+    /// Rows a short page cut by a failure leaves are joined so every page
+    /// but the last holds `BATCH`, which is how rows are found.
+    #[test]
+    fn short_pages_join_into_full_ones() {
+        let mut view = HistoryView::new(None);
+        let mut graph = Graph::default();
+        let mut rows = |n: usize| -> Vec<Row> {
+            (0..n)
+                .map(|i| graph.push(commit(&i.to_string(), &[])))
+                .collect()
+        };
+        view.join(rows(3));
+        view.join(rows(BATCH));
+        view.join(Vec::new());
+        view.join(rows(2));
+        let sizes: Vec<usize> = view.pages.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [BATCH, 5]);
+    }
+
+    /// On a Remote, a page that fails after rows keeps them, the selection
+    /// and the details pane; no page is asked for until Retry at the end of
+    /// the list, which reads on. Refs that moved across a released link
+    /// re-read from the top, keeping the selection.
+    #[test]
+    fn a_late_remote_failure_keeps_the_rows_and_retry_reads_on() {
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let base = egui::Id::new("late");
+        let mut view = HistoryView::new(Some(PathBuf::from(r"H:\src\app")));
+        view.follow(on_box("~/app"));
+        let (requests, pages) = fake_stream(&mut view);
+        let mut graph = Graph::default();
+        let mut rows = |from: usize, n: usize| -> Vec<Row> {
+            (from..from + n)
+                .map(|i| graph.push(commit(&format!("{i:040}"), &[])))
+                .collect()
+        };
+        pages.send(page(rows(0, 5), None)).unwrap();
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert_eq!(view.count, 5);
+        let picked = view.pages[0][2].commit.hash.clone();
+        view.details
+            .select(on_box("~/app"), picked.clone(), ctx.clone());
+        while requests.try_recv().is_ok() {}
+        view.pending = true;
+        pages
+            .send(page(rows(5, 2), Some("Connection to box closed")))
+            .unwrap();
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert_eq!(view.count, 7, "the rows stay");
+        assert_eq!(view.error.as_deref(), Some("Connection to box closed"));
+        assert_eq!(view.details.selected(), Some(picked.as_str()));
+        for _ in 0..3 {
+            frame(&ctx, &mut view, rect, base, vec![]);
+        }
+        assert!(
+            requests.try_recv().is_err(),
+            "nothing asked after a failure"
+        );
+        // Retry, on the row after the last.
+        let retry = egui::pos2(40.0, 45.0 + strip::STRIP_H + ROW_H * 7.0);
+        click_at(&ctx, &mut view, rect, base, retry);
+        assert_eq!(view.error, None);
+        assert!(requests.try_recv().is_ok(), "Retry asks for the next page");
+        assert_eq!(view.count, 7);
+        // The refs moved meanwhile: from the top, selection kept.
+        let generation = view.generation;
+        pages
+            .send(Page {
+                moved: true,
+                ..page(Vec::new(), None)
+            })
+            .unwrap();
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert_eq!(view.generation, generation + 1);
+        assert_eq!(view.details.selected(), Some(picked.as_str()));
+    }
+
+    /// An idle agent's ask that lands while a ref check is in flight is
+    /// kept, then runs once.
+    #[test]
+    fn an_idle_agents_ask_waits_for_a_check_in_flight_and_runs_once() {
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 300.0));
+        let base = egui::Id::new("due");
+        let mut view = HistoryView::new(Some(PathBuf::from(r"H:\src\app")));
+        view.follow(on_box("~/app"));
+        // Read, and checking.
+        view.end = true;
+        view.fingerprint = Some(scope::Fingerprint::default());
+        let (answer, result) = mpsc::sync_channel(1);
+        view.check = Some(Check {
+            cancel: Arc::new(AtomicBool::new(false)),
+            result,
+        });
+        view.was_active = true;
+        view.remote_settled("box");
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert!(view.due, "kept while the check runs");
+        answer.send(None).unwrap();
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert!(!view.due && view.check.is_some(), "then it runs");
+        // Under test the seam refuses the network: the check ends quietly.
+        let deadline = std::time::Instant::now() + BACKGROUND_DEADLINE;
+        while view.check.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the check never ended"
+            );
+            frame(&ctx, &mut view, rect, base, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert!(view.check.is_none(), "once");
+    }
+
+    /// The silent re-read at the top does not flash the strip's spinner;
+    /// a Refresh shows it.
+    #[test]
+    fn a_silent_local_reread_shows_no_spinner() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        git(dir, &["config", "user.name", "History Test"]);
+        git(dir, &["config", "user.email", "history@example.test"]);
+        git(dir, &["commit", "--allow-empty", "-m", "c0"]);
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 300.0));
+        let base = egui::Id::new("quiet");
+        let mut view = HistoryView::new(Some(dir.to_path_buf()));
+        view.follow = watch::Follow::off();
+        view.end = true;
+        view.fingerprint = Some(scope::Fingerprint::default());
+        // A ref check says the refs moved, at the top: a silent re-read.
+        let (answer, result) = mpsc::sync_channel(1);
+        answer.send(Some(1)).unwrap();
+        view.check = Some(Check {
+            cancel: Arc::new(AtomicBool::new(false)),
+            result,
+        });
+        frame(&ctx, &mut view, rect, base, vec![]);
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert!(view.stream.is_some() && !view.reading, "no spinner");
+        // Refresh: a spinner until the first page.
+        view.restart(&ctx, scope::Scope::Current, false);
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert!(view.reading, "a spinner");
+        settle(&ctx, &mut view, rect, base, |v| v.end);
+        assert!(!view.reading);
+    }
+
+    /// A link that dies in the middle of a log record says why (ssh's own
+    /// text), not that the record was incomplete; on both paths.
+    #[test]
+    fn a_link_dying_mid_record_says_why() {
+        let repo = history(20);
+        let dir = repo.path();
+        let home = dir.parent().unwrap();
+        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("git.log");
+        let fake = "git() { case \"$2\" in log) printf 'abc\\000de'; \
+                    echo 'Connection to box closed.' >&2; return 255;; \
+                    *) command git \"$@\";; esac; }\n";
+        for idle in [Some(REMOTE_IDLE), None] {
+            if dialogue_over_sh_with(home, &leaf, &log, fake).is_none() {
+                return;
+            }
+            let (home, leaf, log) = (home.to_path_buf(), leaf.clone(), log.clone());
+            let link: Links = Box::new(move || {
+                dialogue_over_sh_with(&home, &leaf, &log, fake).expect("sh was there")
+            });
+            let read = read_through(
+                Some(link),
+                Site::Local(dir.to_path_buf()),
+                scope::Scope::Current,
+                idle,
+                |_| {},
+            );
+            assert_eq!(read, Err("Connection to box closed.".into()), "{idle:?}");
+        }
     }
 }

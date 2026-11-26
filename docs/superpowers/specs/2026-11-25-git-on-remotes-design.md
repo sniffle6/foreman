@@ -77,9 +77,9 @@ Written in first, then agreed:
   Remote yet. The Windows half of Remote Sessions has never been run, and a
   second quoting dialect doubles the seam for a path with no test machine.
   *(proposed)*
-- **Git History on a Remote is the last step, not the first cut.** Until it
-  lands, History stays on Local and its strip says so, including while
-  Changes beside it shows a Remote. *(proposed)*
+- **Git History follows a Site as Git Changes does**: the strip, the pin,
+  following the focused terminal, and its reads through the seam. It was
+  built last, after the first cut.
 - **The pin is saved with the window.** An unpinned window restores to Local
   and moves on the next terminal focus. *(proposed)*
 - **The commit panel warns when the Remote has no git name or email**, from
@@ -232,7 +232,8 @@ per command, nearly all of it the connect. So:
   directory is cut from the left when it does not fit.
 - **Unreachable Remote**: the strip stays, the body shows ssh's text and a
   Retry control. The previous file list is not kept on screen under an
-  error.
+  error. A History page that fails while paging keeps the rows already
+  loaded, with the error and Retry at the end of the list.
 - **Not a repository there**: today's not-a-repository state, with the
   Remote's directory in it.
 - **Disabled actions** on a Remote keep their place in the menu and say why.
