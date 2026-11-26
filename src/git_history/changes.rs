@@ -13,7 +13,7 @@
 //! Project (`WindowManager`). A Remote has no watch and no timer: it re-reads
 //! when the window becomes active, on Refresh, and when an agent there goes
 //! idle. It is read-only for now: every write and the Diff window are off.
-use super::commit::{CommitPanel, Scope, Write};
+use super::commit::{self, CommitPanel, Limits, Scope, Write};
 use super::file_tree::{self, ChangedFile, FileTree, MenuItem, TreeEvent};
 use super::push::{self, PushDialog};
 use super::strip::{self, Strip};
@@ -316,13 +316,13 @@ fn deletable(t: &DiffTarget) -> bool {
     unversioned(t) || (changed(t) && t.status != 'D')
 }
 
-/// Why a write is off on a Remote. The writes there come in a later step;
-/// until then none runs, so none can land on this PC by mistake.
-const READ_ONLY: &str = "Read-only on a Remote for now: run git from a terminal there";
+/// Why Show in Explorer is off on a Remote.
+const REVEAL_LOCAL: &str = "Explorer shows this PC's files: not on a Remote";
 
 /// The tree's context menu for the selected `files`. Every item is always
 /// listed; each is enabled only if it applies to something selected. On a
-/// `remote` everything but Copy Path is off and says why.
+/// `remote` the items that need this PC's files (or, for now, the Diff
+/// window) are off and say why; the git writes run there.
 fn menu(
     targets: &[DiffTarget],
     files: &[usize],
@@ -343,42 +343,27 @@ fn menu(
             files.len() == 1,
             "The Diff window reads this PC only, for now",
         ),
-        item(
-            Action::Add,
-            "Add to VCS",
-            !busy && any(unversioned),
-            READ_ONLY,
-        ),
-        item(
-            Action::Resolve,
-            "Mark Resolved",
-            !busy && any(conflict),
-            READ_ONLY,
-        ),
-        item(
-            Action::Rollback,
-            "Rollback…",
-            !busy && any(changed),
-            READ_ONLY,
-        ),
+        item(Action::Add, "Add to VCS", !busy && any(unversioned), ""),
+        item(Action::Resolve, "Mark Resolved", !busy && any(conflict), ""),
+        item(Action::Rollback, "Rollback…", !busy && any(changed), ""),
         item(
             Action::Delete,
             "Delete…",
             !busy && any(deletable),
-            "Delete moves files to this PC's Recycle Bin: not on a Remote",
+            commit::DELETE_LOCAL,
         ),
         item(
             Action::Ignore,
             "Add to .gitignore",
             !busy && any(unversioned),
-            "Edits .gitignore through this PC's files: not on a Remote",
+            commit::IGNORE_LOCAL,
         ),
         item(Action::CopyPath, "Copy Path", !files.is_empty(), ""),
         item(
             Action::Reveal,
             "Show in Explorer",
             files.len() == 1,
-            "Explorer shows this PC's files: not on a Remote",
+            REVEAL_LOCAL,
         ),
     ]
 }
@@ -608,6 +593,55 @@ fn remote_name(site: &Option<git::Site>) -> Option<&str> {
     }
 }
 
+/// The commit panel's warning for the Remote shown, from its last Test's
+/// git name and email (`remote_git::commit_warning`). Read again only when
+/// the Remote, its target or that Test changes, so a frame clones nothing.
+#[derive(Default)]
+struct Identity {
+    /// The Remote's name and target, and the Test generation read.
+    key: Option<(String, String, Option<u64>)>,
+    warning: Option<String>,
+}
+impl Identity {
+    fn update(&mut self, ctx: &egui::Context, remote: Option<&str>) {
+        let Some(name) = remote else {
+            if self.key.take().is_some() {
+                self.warning = None;
+            }
+            return;
+        };
+        let settings = crate::config::live(ctx);
+        let Some(r) = settings
+            .remotes
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+        else {
+            // A Remote that is gone: the read says so.
+            self.key = None;
+            self.warning = None;
+            return;
+        };
+        let generation = crate::remote_probe::test_generation(&r.target);
+        if self
+            .key
+            .as_ref()
+            .is_some_and(|(n, t, g)| *n == r.name && *t == r.target && *g == generation)
+        {
+            return;
+        }
+        self.warning = crate::remote_probe::test_entry(&r.target).and_then(|e| match e.last {
+            Some(crate::remote_probe::TestOutcome::Ok(report)) => {
+                crate::remote_git::commit_warning(&r.name, report.git.as_ref())
+            }
+            _ => None,
+        });
+        self.key = Some((r.name.clone(), r.target.clone(), generation));
+    }
+    fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+}
+
 pub struct ChangesView {
     /// Recorded during `show`; the owning manager drains them after the draw.
     pub acts: Vec<HistoryAct>,
@@ -647,6 +681,7 @@ pub struct ChangesView {
     confirm: Option<Confirm>,
     push: Option<PushDialog>,
     commit: CommitPanel,
+    identity: Identity,
     #[cfg(test)]
     tree_top: f32,
     #[cfg(test)]
@@ -687,6 +722,7 @@ impl ChangesView {
             confirm: None,
             push: None,
             commit: CommitPanel::new(),
+            identity: Identity::default(),
             #[cfg(test)]
             tree_top: 0.0,
             #[cfg(test)]
@@ -793,9 +829,9 @@ impl ChangesView {
         }
         self.recheck();
     }
-    /// This PC's directory while the Site is Local: what the writes, the
-    /// push dialog and Explorer use. `None` on a Remote, so none of them
-    /// can run there against this PC.
+    /// This PC's directory while the Site is Local: what the push dialog
+    /// and Explorer use. `None` on a Remote, so neither runs there against
+    /// this PC. The git writes take the Site.
     fn cwd(&self) -> Option<&Path> {
         local_dir(&self.site)
     }
@@ -922,10 +958,12 @@ impl ChangesView {
         status.tree.set_checked(ticked);
         self.scope = scope(status, &self.checked);
     }
-    /// Start `write`. Files it takes out of their section (Add to VCS, a
-    /// rolled-back new file) come back unchecked, as in JetBrains.
+    /// Start `write` at the Site shown; it stays that Site's write to the
+    /// end, whatever is shown when it lands. Files it takes out of their
+    /// section (Add to VCS, a rolled-back new file) come back unchecked, as
+    /// in JetBrains.
     fn start(&mut self, ctx: &egui::Context, write: Write) {
-        let Some(cwd) = self.cwd().map(Path::to_path_buf) else {
+        let Some(site) = self.site.clone() else {
             return;
         };
         let moved = match &write {
@@ -933,7 +971,7 @@ impl ChangesView {
             Write::Rollback { untrack, .. } => untrack.clone(),
             _ => Vec::new(),
         };
-        if self.commit.start(ctx, &cwd, write) {
+        if self.commit.start(ctx, &site, write) {
             for path in &moved {
                 self.checked.remove(path);
             }
@@ -941,10 +979,16 @@ impl ChangesView {
         }
     }
     /// A context-menu choice over `files` (indices into the shown targets).
+    /// On a Remote the local-only ones stop here, before a confirm opens;
+    /// `commit::run` refuses them there too.
     fn act(&mut self, ctx: &egui::Context, action: Action, files: &[usize]) {
         let Some(Ok(status)) = &self.status else {
             return;
         };
+        let local_only = matches!(action, Action::Delete | Action::Ignore | Action::Reveal);
+        if local_only && self.remote().is_some() {
+            return;
+        }
         let targets = &status.targets;
         match action {
             Action::ShowDiff => {
@@ -1035,16 +1079,24 @@ impl ChangesView {
             ),
             outer.max,
         );
-        let locked = self.remote().is_some().then_some(READ_ONLY);
+        self.identity.update(ui.ctx(), remote_name(&self.site));
+        let limits = Limits {
+            no_push: self.remote().is_some().then_some(commit::PUSH_LOCAL),
+            warning: self.identity.warning(),
+        };
         // The commit panel is pinned to the bottom; the tree takes the rest.
         let panel_used = {
             let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             panel.set_clip_rect(inner.intersect(ui.clip_rect()));
             zoom.apply(&mut panel);
-            let cwd = local_dir(&self.site);
-            let (used, outcome) =
-                self.commit
-                    .show(&mut panel, inner, cwd, &self.scope, base, locked);
+            let (used, outcome) = self.commit.show(
+                &mut panel,
+                inner,
+                self.site.as_ref(),
+                &self.scope,
+                base,
+                &limits,
+            );
             // The watch sees the index change; without one, re-read now.
             if outcome.wrote && generation.is_none() {
                 if self.request.is_none() {
@@ -1260,20 +1312,8 @@ impl ChangesView {
         if let Some(Ok(status)) = &self.status {
             if !add.is_empty() {
                 let label = format!("Add to VCS ({})", add.len());
-                let hint = if remote {
-                    READ_ONLY
-                } else {
-                    "Put the checked unversioned files under version control"
-                };
-                tool(
-                    Bar::Add,
-                    Glyph::Add,
-                    &label,
-                    hint,
-                    !busy && !remote,
-                    false,
-                    vec![],
-                );
+                let hint = "Put the checked unversioned files under version control";
+                tool(Bar::Add, Glyph::Add, &label, hint, !busy, false, vec![]);
             }
             // One push at a time; and none while a commit is landing, since
             // the dialog would list the outgoing commits without it.
@@ -1283,7 +1323,7 @@ impl ChangesView {
                 && self.push.is_none()
                 && status.branch.as_deref().is_some_and(|b| b != "(detached)");
             let hint = if remote {
-                READ_ONLY
+                commit::PUSH_LOCAL
             } else {
                 "Review the outgoing commits, then push"
             };
@@ -1568,15 +1608,31 @@ mod tests {
         );
         assert_eq!(enabled(&[0, 2, 3], true), [f, f, f, f, f, f, true, f]);
         assert_eq!(enabled(&[], f), [f; 8]);
-        // On a Remote only Copy Path works; every other item says why.
-        for files in [&[2][..], &[3], &[0, 2, 3]] {
+        // On a Remote the git writes follow the selection as here; Show
+        // Diff, Delete, Add to .gitignore and Show in Explorer keep their
+        // place, are off, and say why.
+        for files in [&[2][..], &[3], &[0], &[0, 2, 3]] {
             let items = menu(&targets, files, false, true);
-            let on: Vec<bool> = items.iter().map(|m| m.enabled).collect();
-            assert_eq!(on, [f, f, f, f, f, f, true, f], "{files:?}");
-            for m in &items {
-                assert_eq!(m.why.is_none(), m.action == Action::CopyPath, "{}", m.label);
+            let here = menu(&targets, files, false, false);
+            for (m, h) in items.iter().zip(&here) {
+                assert_eq!(m.action, h.action);
+                let local_only = matches!(
+                    m.action,
+                    Action::ShowDiff | Action::Delete | Action::Ignore | Action::Reveal
+                );
+                assert_eq!(m.why.is_some(), local_only, "{}", m.label);
+                assert_eq!(m.enabled, h.enabled && !local_only, "{} {files:?}", m.label);
             }
         }
+        let why = |action| {
+            menu(&targets, &[3], false, true)
+                .into_iter()
+                .find(|m| m.action == action)
+                .and_then(|m| m.why)
+        };
+        assert_eq!(why(Action::Delete), Some(commit::DELETE_LOCAL));
+        assert_eq!(why(Action::Ignore), Some(commit::IGNORE_LOCAL));
+        assert_eq!(why(Action::Reveal), Some(REVEAL_LOCAL));
         assert!(
             menu(&targets, &[2], false, false)
                 .iter()
@@ -2083,16 +2139,164 @@ mod tests {
         assert_eq!(files(&view), ["a.txt"]);
     }
 
-    /// On a Remote nothing writes: `start` refuses whatever reaches it, and
-    /// the commit panel is locked with the reason.
+    /// Frames until the shown commit panel's write lands.
+    fn settle_panel(ctx: &egui::Context, view: &mut ChangesView) {
+        let deadline = Instant::now() + crate::git_history::BACKGROUND_DEADLINE;
+        while view.commit.busy() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            frame(ctx, view, true, vec![]);
+        }
+        assert!(!view.commit.busy(), "the write did not land");
+    }
+
+    /// A write started on a Remote belongs to that Site: a Site change while
+    /// it runs neither cancels nor redirects it, the Site shown meanwhile
+    /// never hears of it, and its result is waiting on the Remote's own
+    /// panel on return. Under test the seam refuses the network, so the
+    /// result is that refusal, which also proves it went to the Remote and
+    /// not to this PC's checkout.
     #[test]
-    fn a_remote_site_starts_no_write() {
+    fn a_running_write_keeps_its_site_across_a_site_change() {
+        let repo = repo();
+        std::fs::write(repo.path().join("a.txt"), "a\n").unwrap();
         let ctx = egui::Context::default();
-        let mut view = ChangesView::new(Some(PathBuf::from(r"H:\src\app")));
+        seed_remotes(&ctx);
+        let local = git::Site::Local(repo.path().to_path_buf());
+        let mut view = ChangesView::new(Some(repo.path().to_path_buf()));
+        view.follow = watch::Follow::off();
         view.follow(on_box("~/app"));
         view.start(&ctx, Write::Track(vec!["a.txt".into()]));
-        assert!(!view.commit.busy());
-        assert!(view.cwd().is_none());
+        assert!(view.commit.busy(), "a Remote write starts");
+        // Focus moves to a Local terminal while it runs.
+        view.follow(local.clone());
+        assert!(!view.commit.busy() && view.commit.notice().is_none());
+        assert!(view.kept[&on_box("~/app")].commit.busy());
+        frame(&ctx, &mut view, true, vec![]);
+        settle(&ctx, &mut view, true);
+        assert_eq!(files(&view), ["a.txt"], "Local is untouched");
+        assert!(view.commit.notice().is_none(), "Local never hears of it");
+        // Back on the Remote, its result is there.
+        view.follow(on_box("~/app"));
+        settle_panel(&ctx, &mut view);
+        let notice = view.commit.notice().expect("the Remote's result");
+        assert!(notice.error, "{notice:?}");
+        assert!(notice.text.starts_with("Cannot add to Git"), "{notice:?}");
+        assert!(
+            notice.text.ends_with(crate::remote_probe::UNDER_TEST),
+            "{notice:?}"
+        );
+        // Local still knows nothing of it, and a.txt was never added here.
+        view.follow(local);
+        assert!(view.commit.notice().is_none());
+        assert!(
+            git::output(
+                &git::Site::Local(repo.path().to_path_buf()),
+                &["ls-files"],
+                &flag(),
+                1024,
+                Duration::from_secs(30)
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    /// On a Remote, Delete, Add to .gitignore and Show in Explorer cannot
+    /// run by any route: the menu has them off, a choice that reaches `act`
+    /// anyway stops there (no confirm, no write), Explorer has no local
+    /// directory to open, and `commit::run` refuses them too.
+    #[test]
+    fn on_a_remote_the_local_only_actions_reach_nothing() {
+        let repo = repo();
+        std::fs::write(repo.path().join("notes.txt"), "n\n").unwrap();
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let local = git::Site::Local(repo.path().to_path_buf());
+        let mut view = ChangesView::new(Some(repo.path().to_path_buf()));
+        view.follow = watch::Follow::off();
+        // The list a read on the Remote would bring.
+        let there = load(&local, &flag(), None, false, &mut None)
+            .unwrap()
+            .unwrap();
+        view.follow(on_box("~/app"));
+        view.status = Some(Ok(there));
+        view.started = Some(Instant::now());
+        view.recheck();
+        for action in [Action::Delete, Action::Ignore, Action::Reveal] {
+            view.act(&ctx, action, &[0]);
+            assert!(view.confirm.is_none() && !view.commit.busy(), "{action:?}");
+        }
+        assert!(view.cwd().is_none(), "nothing local for Explorer to open");
+        // And the git writes do start there.
+        view.act(&ctx, Action::Rollback, &[0]);
+        assert!(view.confirm.is_none(), "nothing versioned to roll back");
+        view.act(&ctx, Action::Add, &[0]);
+        assert!(view.commit.busy(), "Add to VCS runs on the Remote");
+        settle_panel(&ctx, &mut view);
+        assert!(repo.path().join("notes.txt").exists());
+        assert!(!repo.path().join(".gitignore").exists());
+    }
+
+    /// The commit panel's warning for a Remote whose last Test found git
+    /// with no email, and none on Local or before a Test. It is text only:
+    /// `CommitPanel::show` never reads it into `ready`.
+    #[test]
+    fn a_remote_without_a_git_email_warns_without_blocking() {
+        let ctx = egui::Context::default();
+        // A target of its own: the Test cache is shared by every test.
+        let settings = crate::config::Settings {
+            remotes: vec![crate::remote::Remote {
+                name: "nameless".into(),
+                target: "me@nameless-o4cou3".into(),
+                shell: crate::remote::RemoteShell::Posix,
+                base: String::new(),
+                dirs: Default::default(),
+            }],
+            ..Default::default()
+        };
+        crate::config::seed_live(&ctx, &settings);
+        let mut view = ChangesView::new(Some(PathBuf::from(r"H:\src\app")));
+        view.follow = watch::Follow::off();
+        let there = git::Site::Remote {
+            remote: "Nameless".into(),
+            dir: "~/app".into(),
+        };
+        view.follow(there.clone());
+        frame(&ctx, &mut view, true, vec![]);
+        assert_eq!(view.identity.warning(), None, "no Test yet");
+        let report = crate::remote_probe::TestReport {
+            git: Some(crate::remote_probe::GitInfo {
+                version: "2.47.3".into(),
+                name: "Ann".into(),
+                email: String::new(),
+            }),
+            shell: crate::remote::RemoteShell::Posix,
+            login_shell: None,
+            curl: true,
+            bash: true,
+            agents: vec![],
+        };
+        crate::remote_probe::put_test_entry(
+            "me@nameless-o4cou3",
+            crate::remote_probe::TestEntry {
+                generation: 1,
+                running: false,
+                last: Some(crate::remote_probe::TestOutcome::Ok(report)),
+            },
+        );
+        frame(&ctx, &mut view, true, vec![]);
+        let warning = view.identity.warning().expect("a warning").to_owned();
+        assert!(
+            warning.starts_with("nameless has no git email set"),
+            "{warning}"
+        );
+        assert!(warning.contains("Settings > Remotes"), "{warning}");
+        view.follow(git::Site::Local(PathBuf::from(r"H:\src\app")));
+        frame(&ctx, &mut view, true, vec![]);
+        assert_eq!(view.identity.warning(), None);
+        view.follow(there);
+        frame(&ctx, &mut view, true, vec![]);
+        assert_eq!(view.identity.warning(), Some(warning.as_str()));
     }
 
     /// The strip at the window's smallest width, on both Sites: the tree and
@@ -2123,7 +2327,11 @@ mod tests {
             "{}",
             view.strip_cache.shown
         );
-        assert!(view.strip_cache.shown.ends_with(&leaf), "{}", view.strip_cache.shown);
+        assert!(
+            view.strip_cache.shown.ends_with(&leaf),
+            "{}",
+            view.strip_cache.shown
+        );
         // The same list, as a read on the Remote would bring it.
         let status = view.status.take();
         let dir = "~/projects/a rather long directory name/app";
@@ -2139,7 +2347,11 @@ mod tests {
             "{}",
             view.strip_cache.shown
         );
-        assert!(view.strip_cache.shown.ends_with("/app"), "{}", view.strip_cache.shown);
+        assert!(
+            view.strip_cache.shown.ends_with("/app"),
+            "{}",
+            view.strip_cache.shown
+        );
         // Wide enough, nothing is cut.
         frame_wide(&ctx, &mut view, true, vec![], 900.0);
         assert_eq!(view.strip_cache.shown, format!("box · {dir}"));
@@ -2160,7 +2372,11 @@ mod tests {
         view.follow(on_box(""));
         frame(&ctx, &mut view, true, vec![]);
         assert!(view.request.is_none() && view.stuck);
-        assert!(failed(&view).starts_with("No directory on box"), "{}", failed(&view));
+        assert!(
+            failed(&view).starts_with("No directory on box"),
+            "{}",
+            failed(&view)
+        );
         assert_eq!(view.strip_cache.shown, "box · no directory");
         view.follow(git::Site::Remote {
             remote: "gone".into(),
@@ -2168,7 +2384,11 @@ mod tests {
         });
         frame(&ctx, &mut view, true, vec![]);
         assert!(view.request.is_none() && view.stuck);
-        assert!(failed(&view).contains("no Remote named \"gone\""), "{}", failed(&view));
+        assert!(
+            failed(&view).contains("no Remote named \"gone\""),
+            "{}",
+            failed(&view)
+        );
         assert_eq!(view.strip_cache.shown, "gone · no directory");
     }
 
@@ -2196,7 +2416,9 @@ mod tests {
         view.follow(on_box("~/app"));
         assert!(view.status.is_none(), "a Site never shown starts blank");
         // The list a read on the Remote would bring.
-        let there = load(&local, &flag(), None, false, &mut None).unwrap().unwrap();
+        let there = load(&local, &flag(), None, false, &mut None)
+            .unwrap()
+            .unwrap();
         view.status = Some(Ok(there));
         view.started = Some(Instant::now());
         view.follow(local.clone());
@@ -2205,7 +2427,10 @@ mod tests {
         assert_eq!(view.seen, seen);
         for _ in 0..5 {
             frame(&ctx, &mut view, true, vec![]);
-            assert!(view.request.as_ref().is_none_or(|r| r.quiet), "no read to wait on");
+            assert!(
+                view.request.as_ref().is_none_or(|r| r.quiet),
+                "no read to wait on"
+            );
             assert_eq!(files(&view), ["b.txt"]);
         }
         view.follow(on_box("~/app"));
@@ -2214,6 +2439,9 @@ mod tests {
         assert!(view.request.is_some(), "a Remote re-reads on return");
         assert_eq!(files(&view), ["b.txt"], "over the kept list");
         settle(&ctx, &mut view, true);
-        assert!(matches!(&view.status, Some(Err(_))), "the failure replaces it");
+        assert!(
+            matches!(&view.status, Some(Err(_))),
+            "the failure replaces it"
+        );
     }
 }

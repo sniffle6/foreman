@@ -3,8 +3,9 @@
 //! the tree (message box, Amend, Commit, Commit and Push…, and a one-click AI
 //! draft of the message). Every write runs on a worker through `git::write`;
 //! one at a time, so two never race for `index.lock`. A push takes no lock
-//! and runs in its own slot beside them, cancellable.
-use super::git::{self, GitError};
+//! and runs in its own slot beside them, cancellable. A write runs at the
+//! Site it was started on, whatever the window shows by the time it lands.
+use super::git::{self, GitError, Site};
 use super::push::{self, Target};
 use super::toolbar::{self, Glyph, Tool};
 use crate::ai_oneshot::{self, LaunchError};
@@ -25,11 +26,24 @@ const AI_MAX_OUTPUT: usize = 16 * 1024;
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// More checked paths than this and the AI draft reads the whole diff.
 const DRAFT_PATHS: usize = 500;
+/// On a Remote, also past this many bytes of checked paths (3 more for
+/// each one's quotes and space): `git diff` takes no pathspec on stdin, so
+/// they ride the ssh command line, and this leaves room under its cap.
+const REMOTE_DRAFT_BYTES: usize = 16 * 1024;
 /// The notice shows at most this many lines, then scrolls.
 const NOTICE_LINES: f32 = 5.0;
 /// The push slot's spinner text and its Cancel hint.
 const PUSHING: &str = "Pushing…";
 const CANCEL_PUSH: &str = "Stop the push; the commit stays and can be pushed again";
+
+/// Why each local-only write is off on a Remote. The menu says these, and
+/// `run` refuses with them, so no route reaches this PC's files from there.
+pub(super) const DELETE_LOCAL: &str =
+    "Delete moves files to this PC's Recycle Bin: not on a Remote";
+pub(super) const IGNORE_LOCAL: &str = "Edits .gitignore through this PC's files: not on a Remote";
+/// Why Push and Commit and Push… are off on a Remote, for now.
+pub(super) const PUSH_LOCAL: &str =
+    "Push from a Remote is not built yet: push from a terminal there";
 
 const AI_RULES: &str = "You write Git commit messages. Reply with ONLY the commit \
 message as plain text: a subject line of at most 72 characters, then optionally a \
@@ -116,64 +130,49 @@ impl Report {
     }
 }
 
-/// `git --literal-pathspecs <args>` over `paths`, fed NUL-separated on stdin
-/// so a long list never hits the command-line limit. No paths: no pathspec.
-fn over_paths(cwd: &Path, args: &[&str], paths: &[String]) -> Result<String, GitError> {
-    let mut all = vec!["--literal-pathspecs"];
-    all.extend(args);
-    if paths.is_empty() {
-        return git::write(&git::Site::Local(cwd.into()), &all, None, None, None);
-    }
-    all.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
-    git::write(
-        &git::Site::Local(cwd.into()),
-        &all,
-        Some(&paths.join("\0")),
-        None,
-        None,
-    )
+/// One git command of a write: `args` over `paths`.
+#[derive(Debug, PartialEq)]
+struct Step<'a> {
+    args: Vec<&'a str>,
+    paths: &'a [String],
 }
 
-/// Worker-only: run one write. `cancel` only reaches a push; every other
-/// write runs to completion (see `git::write`).
-pub(super) fn run(cwd: &Path, write: &Write, cancel: &Arc<AtomicBool>) -> Report {
-    let quiet = |r: Result<String, GitError>, what| {
-        Report::new(r.map(|_| String::new()).map_err(|e| failure(what, e)))
-    };
+fn step<'a>(args: &[&'a str], paths: &'a [String]) -> Step<'a> {
+    Step {
+        args: args.to_vec(),
+        paths,
+    }
+}
+
+/// The git commands Add to VCS, Mark Resolved, Rollback and Commit run, in
+/// order; none for the other writes. The same on every Site.
+fn steps(write: &Write) -> Vec<Step<'_>> {
     match write {
-        Write::Track(paths) => quiet(
-            over_paths(cwd, &["add", "--intent-to-add"], paths),
-            "Cannot add to Git",
-        ),
-        Write::Resolve(paths) => quiet(over_paths(cwd, &["add"], paths), "Cannot mark resolved"),
+        Write::Track(paths) => vec![step(&["add", "--intent-to-add"], paths)],
+        Write::Resolve(paths) => vec![step(&["add"], paths)],
         Write::Rollback { untrack, restore } => {
+            let mut steps = Vec::new();
             // `reset` rather than `rm --cached`: it also works before the
             // first commit, and on intent-to-add entries.
-            if !untrack.is_empty()
-                && let Err(e) = over_paths(cwd, &["reset", "-q"], untrack)
-            {
-                return quiet(Err(e), "Rollback failed");
+            if !untrack.is_empty() {
+                steps.push(step(&["reset", "-q"], untrack));
             }
-            let args = ["restore", "--source=HEAD", "--staged", "--worktree"];
-            if restore.is_empty() {
-                return Report::new(Ok(String::new()));
+            if !restore.is_empty() {
+                let args = ["restore", "--source=HEAD", "--staged", "--worktree"];
+                steps.push(step(&args, restore));
             }
-            quiet(over_paths(cwd, &args, restore), "Rollback failed")
+            steps
         }
-        Write::Delete(paths) => Report::new(recycle(cwd, paths)),
-        Write::Ignore(paths) => Report::new(ignore(cwd, paths)),
         Write::Commit {
             message,
             paths,
             amend,
-            push,
             merge,
+            ..
         } => {
-            if *merge
-                && !paths.is_empty()
-                && let Err(e) = over_paths(cwd, &["add"], paths)
-            {
-                return Report::new(Err(failure("Commit failed", e)));
+            let mut steps = Vec::new();
+            if *merge && !paths.is_empty() {
+                steps.push(step(&["add"], paths));
             }
             let mut args = vec!["commit"];
             if *amend {
@@ -182,25 +181,84 @@ pub(super) fn run(cwd: &Path, write: &Write, cancel: &Arc<AtomicBool>) -> Report
             if !*merge {
                 args.push("--only");
             }
-            args.extend(["-m", message]);
+            // An argument, not stdin: stdin is the path list. A message too
+            // long for a Remote's command line is refused by the seam.
+            args.extend(["-m", message.as_str()]);
             let paths: &[String] = if *merge { &[] } else { paths };
-            let out = match over_paths(cwd, &args, paths) {
-                Ok(out) => out,
-                Err(e) => return Report::new(Err(failure("Commit failed", e))),
-            };
-            // "[main 1a2b3c4] subject"; hooks may print lines before it.
-            let summary = out
-                .lines()
-                .find(|l| l.starts_with('['))
-                .unwrap_or("Committed")
-                .to_owned();
-            Report {
-                committed: true,
-                push: *push,
-                ..Report::new(Ok(summary))
-            }
+            steps.push(Step { args, paths });
+            steps
         }
-        Write::Push(target) => Report::new(push::push(cwd, target, cancel)),
+        Write::Delete(_) | Write::Ignore(_) | Write::Push(_) => Vec::new(),
+    }
+}
+
+/// A step's whole argv: `--literal-pathspecs`, and its paths read
+/// NUL-separated from stdin so a long list never hits a command-line limit
+/// (a Remote's `ssh` line included). No paths: no pathspec.
+fn argv<'a>(step: &Step<'a>) -> Vec<&'a str> {
+    let mut all = vec!["--literal-pathspecs"];
+    all.extend(&step.args);
+    if !step.paths.is_empty() {
+        all.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    }
+    all
+}
+
+fn over_paths(site: &Site, step: &Step) -> Result<String, GitError> {
+    let stdin = (!step.paths.is_empty()).then(|| step.paths.join("\0"));
+    git::write(site, &argv(step), stdin.as_deref(), None, None)
+}
+
+/// This PC's directory at a Local `site`. On a Remote, `why` the write
+/// cannot run there: Delete, Add to .gitignore and push take a local path,
+/// and only this hands them one.
+fn this_pc<'a>(site: &'a Site, why: &str) -> Result<&'a Path, String> {
+    match site {
+        Site::Local(cwd) => Ok(cwd),
+        Site::Remote { .. } => Err(why.to_owned()),
+    }
+}
+
+/// Worker-only: run one write at `site`. `cancel` only reaches a push;
+/// every other write runs to completion (see `git::write`).
+pub(super) fn run(site: &Site, write: &Write, cancel: &Arc<AtomicBool>) -> Report {
+    let what = match write {
+        Write::Track(_) => "Cannot add to Git",
+        Write::Resolve(_) => "Cannot mark resolved",
+        Write::Rollback { .. } => "Rollback failed",
+        Write::Commit { .. } => "Commit failed",
+        Write::Delete(paths) => {
+            return Report::new(this_pc(site, DELETE_LOCAL).and_then(|cwd| recycle(cwd, paths)));
+        }
+        Write::Ignore(paths) => {
+            return Report::new(this_pc(site, IGNORE_LOCAL).and_then(|cwd| ignore(cwd, paths)));
+        }
+        Write::Push(target) => {
+            return Report::new(
+                this_pc(site, PUSH_LOCAL).and_then(|cwd| push::push(cwd, target, cancel)),
+            );
+        }
+    };
+    let mut out = String::new();
+    for step in steps(write) {
+        out = match over_paths(site, &step) {
+            Ok(out) => out,
+            Err(e) => return Report::new(Err(failure(what, e))),
+        };
+    }
+    let Write::Commit { push, .. } = write else {
+        return Report::new(Ok(String::new()));
+    };
+    // "[main 1a2b3c4] subject"; hooks may print lines before it.
+    let summary = out
+        .lines()
+        .find(|l| l.starts_with('['))
+        .unwrap_or("Committed")
+        .to_owned();
+    Report {
+        committed: true,
+        push: *push,
+        ..Report::new(Ok(summary))
     }
 }
 
@@ -312,23 +370,39 @@ fn ignore(cwd: &Path, paths: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// The paths a draft's diff names, or `None` for the whole diff: too many
+/// to name, or on a Remote too long for its command line.
+fn named<'a>(site: &Site, paths: Option<&'a [String]>) -> Option<&'a [String]> {
+    let bytes = |p: &[String]| p.iter().map(|p| p.len() + 3).sum::<usize>();
+    paths.filter(|p| {
+        p.len() <= DRAFT_PATHS && (matches!(site, Site::Local(_)) || bytes(p) <= REMOTE_DRAFT_BYTES)
+    })
+}
+
+/// One of a draft's diffs: against `base`, with `extra`, over `paths`.
+fn diff_args<'a>(base: &[&'a str], extra: &[&'a str], paths: Option<&'a [String]>) -> Vec<&'a str> {
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
+    args.extend(base);
+    args.extend(extra);
+    if let Some(paths) = paths {
+        args.push("--");
+        args.extend(paths.iter().map(String::as_str));
+    }
+    args
+}
+
 /// Worker-only: the prompt for an AI draft, from the diff against HEAD of
 /// `paths` (all changes when `None`), or its `--stat` when too large, and
-/// recent subjects for style.
+/// recent subjects for style. Everything is read through git at `site`;
+/// nothing here opens a working-tree file. On a Remote each read is its own
+/// ssh (three or four), which the AI's own run dwarfs.
 fn draft_prompt(
-    cwd: &Path,
+    site: &Site,
     paths: Option<&[String]>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    let read = |args: &[&str], cap| {
-        git::output(
-            &git::Site::Local(cwd.into()),
-            args,
-            cancel,
-            cap,
-            READ_TIMEOUT,
-        )
-    };
+    let read = |args: &[&str], cap| git::output(site, args, cancel, cap, READ_TIMEOUT);
+    let paths = named(site, paths);
     let born = read(&["rev-parse", "--verify", "-q", "HEAD"], 4096).is_ok();
     // Before the first commit there is no HEAD: staged adds, then
     // intent-to-add files (which only the index-to-worktree diff shows).
@@ -340,13 +414,7 @@ fn draft_prompt(
     let diff = |extra: &[&str], cap| -> Result<String, GitError> {
         let mut text = String::new();
         for base in bases {
-            let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
-            args.extend(*base);
-            args.extend(extra);
-            if let Some(paths) = paths.filter(|p| p.len() <= DRAFT_PATHS) {
-                args.push("--");
-                args.extend(paths.iter().map(String::as_str));
-            }
+            let args = diff_args(base, extra, paths);
             text.push_str(&String::from_utf8_lossy(&read(&args, cap)?));
             if text.len() > cap {
                 return Err(GitError::TooLarge);
@@ -408,14 +476,15 @@ pub(super) fn clean_message(raw: &str) -> Result<String, String> {
 }
 
 fn draft(
-    cwd: &Path,
+    site: &Site,
     paths: Option<&[String]>,
     provider: NamingProvider,
     model: &str,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    let prompt = draft_prompt(cwd, paths, cancel)?;
-    // The CLI runs outside the repository: the diff is all it needs.
+    let prompt = draft_prompt(site, paths, cancel)?;
+    // The CLI runs on this PC, outside the repository, whatever the Site:
+    // the diff is all it needs.
     let scratch = crate::config::config_dir()
         .ok_or("No settings directory")?
         .join("commit-message");
@@ -442,9 +511,9 @@ fn draft(
 }
 
 /// Worker-only: the last commit's message, for Amend.
-fn last_message(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+fn last_message(site: &Site, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let bytes = git::output(
-        &git::Site::Local(cwd.into()),
+        site,
         &["log", "-1", "--format=%B"],
         cancel,
         64 * 1024,
@@ -517,6 +586,16 @@ pub(super) struct Scope {
     pub(super) unborn: bool,
 }
 
+/// What the Site allows the panel beyond what the scope does.
+#[derive(Default)]
+pub(super) struct Limits<'a> {
+    /// Why Commit and Push… is off here; Commit itself still works.
+    pub(super) no_push: Option<&'a str>,
+    /// A warning over the message box that blocks nothing: a Remote whose
+    /// git has no name or email.
+    pub(super) warning: Option<&'a str>,
+}
+
 /// What the panel did this frame, for the Changes window to act on.
 #[derive(Default)]
 pub(super) struct Outcome {
@@ -563,17 +642,18 @@ impl CommitPanel {
     pub(super) fn pushing(&self) -> bool {
         self.push.is_some()
     }
-    /// Start a write unless its slot is taken. Returns whether it started.
-    pub(super) fn start(&mut self, ctx: &egui::Context, cwd: &Path, write: Write) -> bool {
+    /// Start a write at `site` unless its slot is taken. Returns whether it
+    /// started. It runs there to the end: the job owns its own Site.
+    pub(super) fn start(&mut self, ctx: &egui::Context, site: &Site, write: Write) -> bool {
         let is_push = matches!(write, Write::Push(_));
         let taken = if is_push { self.pushing() } else { self.busy() };
         if taken || write.is_empty() {
             return false;
         }
-        let cwd = cwd.to_path_buf();
+        let site = site.clone();
         self.notice = None;
         let doing = write.doing();
-        let job = Job::start(ctx, move |cancel| run(&cwd, &write, cancel));
+        let job = Job::start(ctx, move |cancel| run(&site, &write, cancel));
         if is_push {
             self.push = Some(job);
         } else {
@@ -592,13 +672,18 @@ impl CommitPanel {
         }
         was
     }
-    fn start_draft(&mut self, ctx: &egui::Context, cwd: PathBuf, paths: Option<Vec<String>>) {
+    fn start_draft(&mut self, ctx: &egui::Context, site: Site, paths: Option<Vec<String>>) {
         let settings = crate::config::live(ctx);
         let (provider, model) = (settings.title_provider, settings.title_model.clone());
         self.notice = None;
         self.ai = Some(Job::start(ctx, move |cancel| {
-            draft(&cwd, paths.as_deref(), provider, &model, cancel)
+            draft(&site, paths.as_deref(), provider, &model, cancel)
         }));
+    }
+    /// What the last write or draft said, if it is still up.
+    #[cfg(test)]
+    pub(super) fn notice(&self) -> Option<&Report> {
+        self.notice.as_ref()
     }
     fn poll(&mut self) -> Outcome {
         let mut outcome = Outcome::default();
@@ -643,17 +728,16 @@ impl CommitPanel {
     }
 
     /// Paint the panel bottom-up inside `rect`; returns the height it used
-    /// (the tree takes the rest) and what happened. `locked`: why nothing
-    /// may be committed or drafted here (a Remote, for now); the message
-    /// box stays editable.
+    /// (the tree takes the rest) and what happened. `site` is where a commit,
+    /// a draft and Amend's read run; `None` (no directory) runs nothing.
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
         rect: egui::Rect,
-        cwd: Option<&Path>,
+        site: Option<&Site>,
         scope: &Scope,
         base: egui::Id,
-        locked: Option<&str>,
+        limits: &Limits,
     ) -> (f32, Outcome) {
         let mut outcome = self.poll();
         let th = crate::theme::live(ui.ctx());
@@ -699,8 +783,7 @@ impl CommitPanel {
         let pushing = self.push.is_some();
         // Amend with nothing picked rewrites just the message.
         let something = scope.files > 0 || amend;
-        let ready = cwd.is_some()
-            && locked.is_none()
+        let ready = site.is_some()
             && !scope.conflicts
             && something
             && !blank
@@ -725,7 +808,8 @@ impl CommitPanel {
             "Commit and Push…"
         };
         let provider = crate::config::live(ui.ctx()).title_provider;
-        let can_draft = cwd.is_some() && locked.is_none() && scope.files > 0 && !writing;
+        let can_draft = site.is_some() && scope.files > 0 && !writing;
+        let can_push = ready && limits.no_push.is_none();
         let draft_hint = format!(
             "Draft a message from the diff of {what} with {} (Settings: session-title provider). Replaces the text below.",
             ai_oneshot::program(provider)
@@ -758,9 +842,7 @@ impl CommitPanel {
             need > ui.available_width()
         };
         ui.horizontal(|ui| {
-            let why = if let Some(locked) = locked {
-                locked
-            } else if scope.conflicts {
+            let why = if scope.conflicts {
                 "Resolve the conflicts first"
             } else if !something {
                 "Nothing to commit"
@@ -801,8 +883,13 @@ impl CommitPanel {
                     choices: vec![],
                 };
                 let ai = self.ai.is_some();
+                let why_push = limits.no_push.filter(|_| ready).unwrap_or(why);
                 let mut tools = vec![
-                    tool(push_label, if ready { &ok_push } else { why }, ready),
+                    tool(
+                        push_label,
+                        if can_push { &ok_push } else { why_push },
+                        can_push,
+                    ),
                     if ai {
                         tool("Cancel", "Stop writing the message", true)
                     } else {
@@ -816,9 +903,9 @@ impl CommitPanel {
                     Some(0) => commit = Some(true),
                     Some(1) if ai => self.ai = None,
                     Some(1) => {
-                        if let Some(cwd) = cwd {
+                        if let Some(site) = site {
                             let paths = scope.checked.then(|| scope.paths.clone());
-                            self.start_draft(ui.ctx(), cwd.to_path_buf(), paths);
+                            self.start_draft(ui.ctx(), site.clone(), paths);
                         }
                     }
                     Some(_) => outcome.wrote |= self.cancel_push(),
@@ -826,12 +913,12 @@ impl CommitPanel {
                 }
                 return;
             }
-            if hint(
-                ui.add_enabled(ready, egui::Button::new(push_label)),
-                &ok_push,
-            )
-            .clicked()
-            {
+            let push = ui.add_enabled(can_push, egui::Button::new(push_label));
+            let push = match limits.no_push {
+                Some(no) if ready => push.on_disabled_hover_text(no),
+                _ => hint(push, &ok_push),
+            };
+            if push.clicked() {
                 commit = Some(true);
             }
             if let Some(doing) = doing {
@@ -856,12 +943,12 @@ impl CommitPanel {
                     let r = ui
                         .add_enabled(can_draft, egui::Button::new("AI message"))
                         .on_hover_text(&draft_hint)
-                        .on_disabled_hover_text(locked.unwrap_or("Nothing to commit"));
+                        .on_disabled_hover_text("Nothing to commit");
                     if r.clicked()
-                        && let Some(cwd) = cwd
+                        && let Some(site) = site
                     {
                         let paths = scope.checked.then(|| scope.paths.clone());
-                        self.start_draft(ui.ctx(), cwd.to_path_buf(), paths);
+                        self.start_draft(ui.ctx(), site.clone(), paths);
                     }
                 }
             });
@@ -887,13 +974,11 @@ impl CommitPanel {
         ui.horizontal(|ui| {
             let r = ui
                 .add_enabled(
-                    locked.is_none() && !scope.unborn && !scope.merging && !writing,
+                    !scope.unborn && !scope.merging && !writing,
                     egui::Checkbox::new(&mut self.amend, "Amend"),
                 )
                 .on_hover_text("Rewrite the last commit instead of adding a new one")
-                .on_disabled_hover_text(if let Some(locked) = locked {
-                    locked
-                } else if scope.merging {
+                .on_disabled_hover_text(if scope.merging {
                     "Not while merging"
                 } else {
                     "No commit to amend yet"
@@ -901,13 +986,22 @@ impl CommitPanel {
             if r.changed()
                 && self.amend
                 && self.message.trim().is_empty()
-                && let Some(cwd) = cwd
+                && let Some(site) = site
             {
-                let cwd = cwd.to_path_buf();
-                self.last = Some(Job::start(ui.ctx(), move |c| last_message(&cwd, c)));
+                let site = site.clone();
+                self.last = Some(Job::start(ui.ctx(), move |c| last_message(&site, c)));
             }
         });
-        if let (Some(push), Some(cwd)) = (commit, cwd) {
+        if let Some(warning) = limits.warning {
+            ui.add(
+                egui::Label::new(egui::RichText::new(warning).color(th.caret))
+                    .wrap()
+                    .selectable(true),
+            );
+        }
+        if let (Some(push), Some(site)) = (commit, site)
+            && !(push && limits.no_push.is_some())
+        {
             let write = Write::Commit {
                 message: self.message.clone(),
                 paths: scope.paths.clone(),
@@ -915,7 +1009,7 @@ impl CommitPanel {
                 push,
                 merge: scope.merging,
             };
-            self.start(ui.ctx(), cwd, write);
+            self.start(ui.ctx(), site, write);
         }
         (ui.min_rect().height(), outcome)
     }
@@ -947,7 +1041,7 @@ mod tests {
     }
     /// `super::run` with a flag nobody sets.
     fn run(cwd: &Path, write: &Write) -> Report {
-        super::run(cwd, write, &never())
+        super::run(&Site::Local(cwd.into()), write, &never())
     }
 
     fn repo() -> tempfile::TempDir {
@@ -1275,7 +1369,8 @@ mod tests {
         let target = push::target(&dir, &never()).unwrap();
         let cancel = never();
         let flag = cancel.clone();
-        let worker = std::thread::spawn(move || super::run(&dir, &Write::Push(target), &flag));
+        let worker =
+            std::thread::spawn(move || super::run(&Site::Local(dir), &Write::Push(target), &flag));
         let tree = watch_tree(&hang.chain, crate::git_history::BACKGROUND_DEADLINE);
         assert!(
             !tree[0].1.dead_within_ms(200),
@@ -1330,10 +1425,11 @@ mod tests {
         let ctx = egui::Context::default();
         let target = push::target(dir, &never()).unwrap();
         let mut panel = CommitPanel::new();
-        assert!(panel.start(&ctx, dir, Write::Push(target.clone())));
+        let site = Site::Local(dir.into());
+        assert!(panel.start(&ctx, &site, Write::Push(target.clone())));
         assert!(panel.pushing() && !panel.busy());
         assert!(
-            !panel.start(&ctx, dir, Write::Push(target)),
+            !panel.start(&ctx, &site, Write::Push(target)),
             "one push at a time"
         );
         std::fs::write(dir.join("a.txt"), "a\n").unwrap();
@@ -1346,7 +1442,7 @@ mod tests {
             merge: false,
         };
         assert!(
-            panel.start(&ctx, dir, commit),
+            panel.start(&ctx, &site, commit),
             "a commit runs beside the push"
         );
         assert!(panel.busy() && panel.pushing());
@@ -1377,7 +1473,9 @@ mod tests {
             |ui| {
                 let scope = Scope::default();
                 let base = egui::Id::new("commit-test");
-                used = panel.show(ui, rect, None, &scope, base, None).0;
+                used = panel
+                    .show(ui, rect, None, &scope, base, &Limits::default())
+                    .0;
             },
         );
         used
@@ -1419,13 +1517,13 @@ mod tests {
         let dir = repo.path();
         let never = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            draft_prompt(dir, None, &never),
+            draft_prompt(&Site::Local(dir.into()), None, &never),
             Err("Nothing to commit".into())
         );
         // No HEAD yet: an Add to VCS file (intent-to-add) is in the draft.
         std::fs::write(dir.join("small.txt"), "hello\n").unwrap();
         git(dir, &["add", "-N", "small.txt"]);
-        let prompt = draft_prompt(dir, None, &never).unwrap();
+        let prompt = draft_prompt(&Site::Local(dir.into()), None, &never).unwrap();
         assert!(prompt.contains("+hello"), "{prompt}");
         git(dir, &["add", "small.txt"]);
         git(dir, &["commit", "-m", "style: sample subject"]);
@@ -1433,17 +1531,318 @@ mod tests {
         std::fs::write(dir.join("small.txt"), "changed\n").unwrap();
         std::fs::write(dir.join("other.txt"), "x\n").unwrap();
         git(dir, &["add", "-N", "other.txt"]);
-        let prompt = draft_prompt(dir, Some(&["small.txt".into()]), &never).unwrap();
+        let prompt = draft_prompt(
+            &Site::Local(dir.into()),
+            Some(&["small.txt".into()]),
+            &never,
+        )
+        .unwrap();
         assert!(
             prompt.contains("+changed") && !prompt.contains("other.txt"),
             "{prompt}"
         );
         std::fs::write(dir.join("big.txt"), "line\n".repeat(20_000)).unwrap();
         git(dir, &["add", "big.txt"]);
-        let prompt = draft_prompt(dir, None, &never).unwrap();
+        let prompt = draft_prompt(&Site::Local(dir.into()), None, &never).unwrap();
         assert!(prompt.contains("style: sample subject"));
         assert!(prompt.contains("too large"));
         assert!(prompt.contains("big.txt"));
         assert!(prompt.len() < DIFF_CAP + 1024);
+    }
+
+    // -----------------------------------------------------------------------
+    // The writes on a Remote
+    // -----------------------------------------------------------------------
+
+    fn on_box() -> Site {
+        Site::Remote {
+            remote: "box".into(),
+            dir: "~/app".into(),
+        }
+    }
+
+    /// The Remote scripts and stdin `write` sends, one per git command.
+    fn remote_steps(dir: &str, write: &Write) -> Vec<(String, String)> {
+        steps(write)
+            .iter()
+            .map(|s| (git::write_script(dir, &argv(s)), s.paths.join("\0")))
+            .collect()
+    }
+
+    /// Every argument shape Add to VCS, Mark Resolved, Rollback and Commit
+    /// send to a Remote, as the exact script and stdin: paths only ever on
+    /// stdin, NUL-separated with no trailing NUL, and the message as one
+    /// quoted `-m` argument whatever it holds.
+    #[test]
+    fn every_write_shape_reaches_a_remote_as_its_exact_script() {
+        const HEAD: &str = "cd -- \"$HOME\"/'my app' || exit 1\nexport GIT_TERMINAL_PROMPT=0\n";
+        const LIST: &str = " '--pathspec-from-file=-' '--pathspec-file-nul'";
+        let script = |git: &str| format!("{HEAD}exec git --no-pager '--literal-pathspecs' {git}\n");
+        let odd = strings(&["-dash file.txt", "dir with space/a\"b'c.txt", "é [x].rs"]);
+        let commit = |message: &str, paths: &[&str], amend, merge| Write::Commit {
+            message: message.into(),
+            paths: strings(paths),
+            amend,
+            push: false,
+            merge,
+        };
+        let multi = "fix(x): it's \"done\"\n\nBody $HOME `id` $(id) \\ é\n\t# kept\n-- \n";
+        let cases: Vec<(Write, Vec<(String, &str)>)> = vec![
+            (
+                Write::Track(odd.clone()),
+                vec![(
+                    script(&format!("'add' '--intent-to-add'{LIST}")),
+                    "-dash file.txt\0dir with space/a\"b'c.txt\0é [x].rs",
+                )],
+            ),
+            (
+                Write::Resolve(strings(&["clash.rs"])),
+                vec![(script(&format!("'add'{LIST}")), "clash.rs")],
+            ),
+            (
+                Write::Rollback {
+                    untrack: strings(&["fresh.rs", "new.rs"]),
+                    restore: strings(&["a.rs", "old.rs"]),
+                },
+                vec![
+                    (script(&format!("'reset' '-q'{LIST}")), "fresh.rs\0new.rs"),
+                    (
+                        script(&format!(
+                            "'restore' '--source=HEAD' '--staged' '--worktree'{LIST}"
+                        )),
+                        "a.rs\0old.rs",
+                    ),
+                ],
+            ),
+            (
+                Write::Rollback {
+                    untrack: vec![],
+                    restore: strings(&["a.rs"]),
+                },
+                vec![(
+                    script(&format!(
+                        "'restore' '--source=HEAD' '--staged' '--worktree'{LIST}"
+                    )),
+                    "a.rs",
+                )],
+            ),
+            (
+                commit(multi, &["a.rs", "-dash file.txt"], false, false),
+                vec![(
+                    script(&format!(
+                        "'commit' '--only' '-m' 'fix(x): it'\\''s \"done\"\n\nBody $HOME `id` $(id) \\ é\n\t# kept\n-- \n'{LIST}"
+                    )),
+                    "a.rs\0-dash file.txt",
+                )],
+            ),
+            (
+                commit("-x: a leading dash", &["a.rs"], true, false),
+                vec![(
+                    script(&format!(
+                        "'commit' '--amend' '--only' '-m' '-x: a leading dash'{LIST}"
+                    )),
+                    "a.rs",
+                )],
+            ),
+            // Amend with nothing picked: the message alone, no pathspec.
+            (
+                commit("reworded", &[], true, false),
+                vec![(script("'commit' '--amend' '--only' '-m' 'reworded'"), "")],
+            ),
+            // While merging the paths are added, then the whole index goes.
+            (
+                commit("Merge branch 'x'", &["clash.rs"], false, true),
+                vec![
+                    (script(&format!("'add'{LIST}")), "clash.rs"),
+                    (script("'commit' '-m' 'Merge branch '\\''x'\\'''"), ""),
+                ],
+            ),
+        ];
+        for (write, want) in cases {
+            let got = remote_steps("~/my app", &write);
+            let want: Vec<(String, String)> =
+                want.into_iter().map(|(s, i)| (s, i.to_owned())).collect();
+            assert_eq!(got, want, "{write:?}");
+        }
+        // The local-only writes have no git steps to send anywhere.
+        assert!(steps(&Write::Delete(odd.clone())).is_empty());
+        assert!(steps(&Write::Ignore(odd)).is_empty());
+    }
+
+    /// The scripts the writes send, run by a real `sh` with real git in a
+    /// directory with a space and a quote under `$HOME`, paths on stdin:
+    /// Add to VCS then a partial commit with a multi-line, leading-dash
+    /// message. The commit holds just the paths sent, and its message is
+    /// byte for byte what local git stores for the same message. Only ssh
+    /// is missing. Skips when `sh` is not on PATH.
+    #[test]
+    fn a_real_sh_runs_the_remote_writes_like_local_git() {
+        let have_sh = std::process::Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !have_sh {
+            eprintln!("skipped: no sh");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("it's my app");
+        std::fs::create_dir(&dir).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Commit Test"],
+            &["config", "user.email", "commit@example.test"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(&dir, args);
+        }
+        let names = [
+            "-dash file.txt",
+            "with space.txt",
+            "ünï [code].txt",
+            "left.txt",
+        ];
+        for f in names {
+            std::fs::write(dir.join(f), "one\n").unwrap();
+        }
+        let home_var = home.path().to_string_lossy().replace('\\', "/");
+        let send = |write: &Write| {
+            for (script, stdin) in remote_steps("~/it's my app", write) {
+                let mut child = std::process::Command::new("sh")
+                    .args(["-c", &crate::remote::posix_line(&script)])
+                    .env("HOME", &home_var)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                use std::io::Write as _;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(stdin.as_bytes())
+                    .unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "{script}\n{out:?}");
+            }
+        };
+        send(&Write::Track(strings(&names[..3])));
+        assert_eq!(
+            git(&dir, &["ls-files", "-z"])
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .count(),
+            3
+        );
+        let message = "-x: it's \"done\"\n\nBody $HOME `id` $(id) \\ é 🦀\n\t# kept\n-- \n";
+        let write = Write::Commit {
+            message: message.into(),
+            paths: strings(&names[..2]),
+            amend: false,
+            push: false,
+            merge: false,
+        };
+        send(&write);
+        let committed = git(&dir, &["show", "--name-only", "--format=", "-z"]);
+        let mut committed: Vec<&str> = committed.split('\0').filter(|p| !p.is_empty()).collect();
+        committed.sort();
+        assert_eq!(committed, ["-dash file.txt", "with space.txt"]);
+        // Still intent-to-add, not committed; and never added at all.
+        assert!(git(&dir, &["status", "--porcelain"]).contains("?? left.txt"));
+        // The same message committed by local git, through `run`.
+        let twin = repo();
+        std::fs::write(twin.path().join("a.txt"), "one\n").unwrap();
+        ok(run(twin.path(), &Write::Track(strings(&["a.txt"]))));
+        ok(commit(twin.path(), message, &["a.txt"], false));
+        let stored = |d: &Path| git(d, &["log", "-1", "--format=%B"]);
+        assert_eq!(stored(&dir), stored(twin.path()));
+    }
+
+    /// On a Remote, Delete, Add to .gitignore and push refuse with their
+    /// reason before anything runs: they take this PC's path only from a
+    /// Local Site. The git writes go to the seam instead, which under test
+    /// refuses the network.
+    #[test]
+    fn on_a_remote_the_local_only_writes_refuse_and_the_rest_go_there() {
+        let site = on_box();
+        let paths = strings(&["notes.txt"]);
+        for (write, why) in [
+            (Write::Delete(paths.clone()), DELETE_LOCAL),
+            (Write::Ignore(paths.clone()), IGNORE_LOCAL),
+        ] {
+            let report = super::run(&site, &write, &never());
+            assert_eq!((report.text.as_str(), report.error), (why, true));
+        }
+        for write in [
+            Write::Track(paths.clone()),
+            Write::Resolve(paths.clone()),
+            Write::Rollback {
+                untrack: vec![],
+                restore: paths.clone(),
+            },
+        ] {
+            let report = super::run(&site, &write, &never());
+            assert!(report.error, "{report:?}");
+            assert!(
+                report.text.ends_with(crate::remote_probe::UNDER_TEST),
+                "{report:?}"
+            );
+        }
+        let report = commit_on(&site, "m", &["notes.txt"]);
+        assert!(report.error && !report.committed, "{report:?}");
+        assert!(report.text.starts_with("Commit failed: "), "{report:?}");
+        // The AI draft reads through the seam too, never this PC's files.
+        let drafted = draft_prompt(&site, Some(&paths), &never());
+        assert!(
+            drafted
+                .as_ref()
+                .is_err_and(|e| e.ends_with(crate::remote_probe::UNDER_TEST)),
+            "{drafted:?}"
+        );
+    }
+
+    fn commit_on(site: &Site, message: &str, paths: &[&str]) -> Report {
+        super::run(
+            site,
+            &Write::Commit {
+                message: message.into(),
+                paths: strings(paths),
+                amend: false,
+                push: false,
+                merge: false,
+            },
+            &never(),
+        )
+    }
+
+    /// A draft names its checked paths on the diff's command line. On a
+    /// Remote that line has a cap, so past `REMOTE_DRAFT_BYTES` the draft
+    /// reads the whole diff, as it does past `DRAFT_PATHS`; and the most it
+    /// names still fits, with a long target and directory.
+    #[test]
+    fn a_remote_draft_names_its_paths_only_while_they_fit() {
+        let local = Site::Local(PathBuf::from(r"C:\app"));
+        let few = strings(&["a.rs", "b.rs"]);
+        assert_eq!(named(&on_box(), Some(&few)), Some(&few[..]));
+        assert_eq!(named(&on_box(), None), None);
+        let many: Vec<String> = (0..DRAFT_PATHS + 1).map(|i| format!("{i}.rs")).collect();
+        assert_eq!(named(&local, Some(&many)), None);
+        // Paths of 100 bytes, as many as the budget takes, then one more.
+        let path = |i: usize| format!("{i:0>100}");
+        let fit = REMOTE_DRAFT_BYTES / 103;
+        let most: Vec<String> = (0..fit).map(path).collect();
+        let over: Vec<String> = (0..=fit).map(path).collect();
+        assert!(fit < DRAFT_PATHS);
+        assert_eq!(named(&on_box(), Some(&most)), Some(&most[..]));
+        assert_eq!(named(&on_box(), Some(&over)), None);
+        assert_eq!(named(&local, Some(&over)), Some(&over[..]));
+        // The longest diff a draft sends, at the budget, still goes.
+        let target = format!("{}@{}", "u".repeat(32), "h".repeat(223));
+        let dir = format!("~/{}", "d".repeat(1024));
+        for base in [&["HEAD"][..], &["--cached"], &[]] {
+            let args = diff_args(base, &["--stat=200"], Some(&most));
+            assert!(git::sendable(&target, &dir, &args), "{base:?}");
+        }
     }
 }

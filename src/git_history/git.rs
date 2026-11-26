@@ -69,11 +69,22 @@ impl Exit {
 /// A finished read's exit as an error, if it is one. Over ssh, 255 is ssh's
 /// own failure; git exits 128 or 1 and never 255 for the reads made here.
 fn verdict(code: Option<i32>, success: bool, ssh: bool, stderr: &[u8]) -> Result<(), GitError> {
-    let text = || String::from_utf8_lossy(stderr).trim().to_owned();
-    match (success, ssh && code == Some(255)) {
-        (true, _) => Ok(()),
-        (false, true) => Err(GitError::Ssh(text())),
-        (false, false) => Err(GitError::Failed(text())),
+    if success {
+        return Ok(());
+    }
+    Err(failed(
+        code,
+        ssh,
+        String::from_utf8_lossy(stderr).trim().to_owned(),
+    ))
+}
+
+/// A non-zero exit as an error: ssh's own (255 over ssh) or git's.
+fn failed(code: Option<i32>, ssh: bool, text: String) -> GitError {
+    if ssh && code == Some(255) {
+        GitError::Ssh(text)
+    } else {
+        GitError::Failed(text)
     }
 }
 
@@ -443,7 +454,8 @@ pub(super) fn output_probed(
 
 /// Worker-only write: run `git <args>`, feeding `stdin` if any. Returns
 /// stdout then stderr, trimmed; a non-zero exit is `Failed` with the same
-/// text, since hooks and "nothing to commit" print to stdout.
+/// text, since hooks and "nothing to commit" print to stdout (`Ssh` for
+/// ssh's own exit 255 on a Remote).
 ///
 /// With a `cancel` flag or a `timeout` the child goes into a kill-on-close
 /// job object right after spawn, and cancel or timeout drops it: that kills
@@ -534,8 +546,30 @@ pub(super) fn write(
     if status.success() {
         Ok(text)
     } else {
-        Err(GitError::Failed(text))
+        let ssh = matches!(site, Site::Remote { .. });
+        Err(failed(status.code(), ssh, text))
     }
+}
+
+/// The script a write of `args` runs in `dir` on a Remote, for the write
+/// shapes' table in `commit`.
+#[cfg(test)]
+pub(super) fn write_script(dir: &str, args: &[&str]) -> String {
+    remote_script(dir, args, Access::Write)
+}
+
+/// Whether a read of `args` in `dir` fits the local `ssh` command line, for
+/// a Remote whose target is `target`.
+#[cfg(test)]
+pub(super) fn sendable(target: &str, dir: &str, args: &[&str]) -> bool {
+    let remotes = [crate::remote::Remote {
+        name: "box".into(),
+        target: target.into(),
+        shell: crate::remote::RemoteShell::Posix,
+        base: String::new(),
+        dirs: Default::default(),
+    }];
+    ssh_argv(&remotes, "box", dir, args, Access::Read).is_ok()
 }
 
 #[cfg(test)]

@@ -77,6 +77,23 @@ pub fn line(git: Option<&GitInfo>) -> Line {
     }
 }
 
+/// The Git Changes commit panel's warning for Remote `name`, from what its
+/// last Test read of its git. `None` when it has a name and an email, or no
+/// git at all (the window says that itself). It never blocks the commit.
+pub fn commit_warning(name: &str, git: Option<&GitInfo>) -> Option<String> {
+    let g = git?;
+    let lacks = match (g.name.is_empty(), g.email.is_empty()) {
+        (false, false) => return None,
+        (true, true) => "name or email",
+        (true, false) => "name",
+        (false, true) => "email",
+    };
+    Some(format!(
+        "{name} has no git {lacks} set: a commit there gets a made-up author, or git \
+         refuses it. Settings > Remotes can copy this PC's."
+    ))
+}
+
 /// Why `value` cannot be written, or `Ok`. One line; no `"`, which a
 /// Windows Remote's command line cannot carry to git.
 fn check_value(what: &str, value: &str) -> Result<(), String> {
@@ -261,6 +278,23 @@ mod tests {
         ] {
             let l = line(git.as_ref());
             assert_eq!((l.text.as_str(), l.lacks), (want, lacks));
+        }
+    }
+
+    /// The commit panel warns only for a Remote whose git lacks something,
+    /// says what, and points at Settings > Remotes.
+    #[test]
+    fn the_commit_warning_names_what_is_missing() {
+        assert_eq!(commit_warning("desk", Some(&info("A", "a@b"))), None);
+        assert_eq!(commit_warning("desk", None), None);
+        for (git, lacks) in [
+            (info("", ""), "no git name or email set"),
+            (info("", "a@b"), "no git name set"),
+            (info("A", ""), "no git email set"),
+        ] {
+            let w = commit_warning("desk", Some(&git)).unwrap();
+            assert!(w.starts_with(&format!("desk has {lacks}:")), "{w}");
+            assert!(w.contains("Settings > Remotes"), "{w}");
         }
     }
 
