@@ -1,13 +1,13 @@
 //! Which refs the Git History timeline walks. The header dropdown picks a
 //! `Scope`; a worker resolves it against the repository into `git log`
 //! revisions and a label, and lists the branches the dropdown offers. Git
-//! never runs on the GUI thread.
+//! never runs on the GUI thread. Each worker's reads share one
+//! [`git::Reads`], so on a Remote they cost one ssh, not one per read.
 use super::git;
-use std::path::Path;
-use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// Each local read's limit, and a Remote link's that ends in no stream.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
 const CAP: usize = 4 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -108,69 +108,64 @@ fn group(refnames: &str, head: Option<String>, upstream: Option<String>) -> Bran
     b
 }
 
-fn text(cwd: &Path, args: &[&str], cancel: &Arc<AtomicBool>) -> Result<String, git::GitError> {
-    git::output(&git::Site::Local(cwd.into()), args, cancel, CAP, TIMEOUT)
+fn text(reads: &mut git::Reads, args: &[&str]) -> Result<String, git::GitError> {
+    reads
+        .read(args, CAP)
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
 }
 
 /// Whether `rev` names a commit. A torn-down card branch does not.
-fn exists(cwd: &Path, rev: &str, cancel: &Arc<AtomicBool>) -> bool {
+fn exists(reads: &mut git::Reads, rev: &str) -> bool {
     let spec = format!("{rev}^{{commit}}");
-    text(cwd, &["rev-parse", "--verify", "--quiet", &spec], cancel).is_ok()
+    text(reads, &["rev-parse", "--verify", "--quiet", &spec]).is_ok()
 }
 
 /// The checked-out branch's short name (`None` when detached) and its
 /// upstream's full refname, which cannot collide with a local branch name.
-fn head_and_upstream(cwd: &Path, cancel: &Arc<AtomicBool>) -> (Option<String>, Option<String>) {
-    let head = text(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"], cancel).ok();
+fn head_and_upstream(reads: &mut git::Reads) -> (Option<String>, Option<String>) {
+    let head = text(reads, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let upstream = head
         .as_ref()
-        .and_then(|_| {
-            text(
-                cwd,
-                &["rev-parse", "--symbolic-full-name", "@{upstream}"],
-                cancel,
-            )
-            .ok()
-        })
+        .and_then(|_| text(reads, &["rev-parse", "--symbolic-full-name", "@{upstream}"]).ok())
         .filter(|u| !u.is_empty());
     (head, upstream)
 }
 
+/// `not_repo`: what to say when git says this is no repository and prints
+/// nothing to say it with (a Remote's reads drop git's stderr).
 pub(super) fn resolve(
-    cwd: &Path,
+    reads: &mut git::Reads,
     scope: Scope,
-    cancel: &Arc<AtomicBool>,
+    not_repo: &str,
 ) -> Result<Resolved, String> {
-    text(cwd, &["rev-parse", "--git-dir"], cancel).map_err(|e| match e {
-        git::GitError::Failed(s) if s.is_empty() => "Not a Git repository".to_string(),
+    text(reads, &["rev-parse", "--git-dir"]).map_err(|e| match e {
+        git::GitError::Failed(s) if s.is_empty() => not_repo.to_string(),
         e => e.to_string(),
     })?;
     let scope = match scope {
-        Scope::Branch(r) if !exists(cwd, &r, cancel) => Scope::Current,
+        Scope::Branch(r) if !exists(reads, &r) => Scope::Current,
         scope => scope,
     };
-    let (head, upstream) = head_and_upstream(cwd, cancel);
+    let (head, upstream) = head_and_upstream(reads);
     Ok(Resolved {
-        revisions: revisions(&scope, exists(cwd, "HEAD", cancel), upstream.as_deref()),
+        revisions: revisions(&scope, exists(reads, "HEAD"), upstream.as_deref()),
         label: label(&scope, head.as_deref()),
         scope,
     })
 }
 
-pub(super) fn branches(cwd: &Path, cancel: &Arc<AtomicBool>) -> Result<Branches, String> {
+pub(super) fn branches(reads: &mut git::Reads) -> Result<Branches, String> {
     let refs = text(
-        cwd,
+        reads,
         &[
             "for-each-ref",
             "--format=%(refname)",
             "refs/heads",
             "refs/remotes",
         ],
-        cancel,
     )
     .map_err(|e| e.to_string())?;
-    let (head, upstream) = head_and_upstream(cwd, cancel);
+    let (head, upstream) = head_and_upstream(reads);
     Ok(group(&refs, head, upstream))
 }
 
@@ -240,12 +235,11 @@ pub(super) fn fingerprint(refs: &str, head: Option<&str>, scope: &Scope) -> Fing
 
 /// Worker-only: the scope's fingerprint as the repository stands now.
 pub(super) fn read_fingerprint(
-    cwd: &Path,
+    reads: &mut git::Reads,
     scope: &Scope,
-    cancel: &Arc<AtomicBool>,
 ) -> Result<Fingerprint, String> {
-    let refs = text(cwd, &["for-each-ref", FOR_EACH_REF], cancel).map_err(|e| e.to_string())?;
-    let head = text(cwd, &["rev-parse", "-q", "--verify", "HEAD"], cancel).ok();
+    let refs = text(reads, &["for-each-ref", FOR_EACH_REF]).map_err(|e| e.to_string())?;
+    let head = text(reads, &["rev-parse", "-q", "--verify", "HEAD"]).ok();
     Ok(fingerprint(&refs, head.as_deref(), scope))
 }
 
@@ -253,10 +247,9 @@ pub(super) fn read_fingerprint(
 /// when Git can't say (an old tip was pruned, too many tips for one
 /// command line).
 pub(super) fn new_commits(
-    cwd: &Path,
+    reads: &mut git::Reads,
     revisions: &[String],
     old: &[String],
-    cancel: &Arc<AtomicBool>,
 ) -> Option<usize> {
     if revisions.is_empty() || old.len() > 500 {
         return None;
@@ -266,7 +259,7 @@ pub(super) fn new_commits(
     args.push("--not");
     args.extend(old.iter().map(String::as_str));
     args.push("--");
-    text(cwd, &args, cancel).ok()?.parse().ok()
+    text(reads, &args).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -274,8 +267,23 @@ mod tests {
     use super::*;
     use crate::git_history::tests::git;
 
+    use std::path::Path;
+    use std::sync::{Arc, atomic::AtomicBool};
+
     fn cancel() -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(false))
+    }
+    /// Run `f` over Local reads of `dir`, as the History workers do.
+    fn at<T>(dir: &Path, f: impl FnOnce(&mut git::Reads) -> T) -> T {
+        let c = cancel();
+        f(&mut git::Reads::new(
+            &git::Site::Local(dir.into()),
+            &c,
+            TIMEOUT,
+        ))
+    }
+    fn resolve_at(dir: &Path, scope: Scope) -> Result<Resolved, String> {
+        at(dir, |r| resolve(r, scope, "Not a Git repository"))
     }
     fn repo_with_root() -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
@@ -370,11 +378,11 @@ mod tests {
     fn resolve_checks_the_repo_and_falls_back_from_a_deleted_branch() {
         let empty = tempfile::tempdir().unwrap();
         assert!(
-            resolve(empty.path(), Scope::Current, &cancel()).is_err(),
+            resolve_at(empty.path(), Scope::Current).is_err(),
             "not a repository"
         );
         git(empty.path(), &["init", "-b", "main"]);
-        let unborn = resolve(empty.path(), Scope::Current, &cancel()).unwrap();
+        let unborn = resolve_at(empty.path(), Scope::Current).unwrap();
         assert!(unborn.revisions.is_empty(), "{unborn:?}");
         assert_eq!(unborn.label, "main");
 
@@ -382,18 +390,18 @@ mod tests {
         let dir = repo.path();
         git(dir, &["branch", "topic"]);
         let topic = Scope::Branch("refs/heads/topic".into());
-        let picked = resolve(dir, topic.clone(), &cancel()).unwrap();
+        let picked = resolve_at(dir, topic.clone()).unwrap();
         assert_eq!(
             (picked.revisions.clone(), picked.label.as_str()),
             (vec!["refs/heads/topic".to_string()], "topic")
         );
         git(dir, &["branch", "-D", "topic"]);
-        let gone = resolve(dir, topic, &cancel()).unwrap();
+        let gone = resolve_at(dir, topic).unwrap();
         assert_eq!(gone.scope, Scope::Current);
         assert_eq!(gone.revisions, ["HEAD"]);
         git(dir, &["checkout", "--detach"]);
         assert_eq!(
-            resolve(dir, Scope::Current, &cancel()).unwrap().label,
+            resolve_at(dir, Scope::Current).unwrap().label,
             "Detached HEAD"
         );
     }
@@ -438,18 +446,18 @@ mod tests {
     fn new_commits_counts_what_the_old_tips_did_not_reach() {
         let repo = repo_with_root();
         let dir = repo.path();
-        let before = read_fingerprint(dir, &Scope::Local, &cancel()).unwrap();
+        let before = at(dir, |r| read_fingerprint(r, &Scope::Local)).unwrap();
         git(dir, &["commit", "--allow-empty", "-m", "one"]);
         git(dir, &["commit", "--allow-empty", "-m", "two"]);
         git(dir, &["branch", "card/a1"]);
-        let after = read_fingerprint(dir, &Scope::Local, &cancel()).unwrap();
+        let after = at(dir, |r| read_fingerprint(r, &Scope::Local)).unwrap();
         assert_ne!(after.hash, before.hash);
         let local = revisions(&Scope::Local, true, None);
-        assert_eq!(new_commits(dir, &local, &before.tips, &cancel()), Some(2));
-        assert_eq!(new_commits(dir, &local, &after.tips, &cancel()), Some(0));
+        assert_eq!(at(dir, |r| new_commits(r, &local, &before.tips)), Some(2));
+        assert_eq!(at(dir, |r| new_commits(r, &local, &after.tips)), Some(0));
         let pruned = ["0".repeat(40)];
-        assert_eq!(new_commits(dir, &local, &pruned, &cancel()), None);
-        assert_eq!(new_commits(dir, &[], &before.tips, &cancel()), None);
+        assert_eq!(at(dir, |r| new_commits(r, &local, &pruned)), None);
+        assert_eq!(at(dir, |r| new_commits(r, &[], &before.tips)), None);
     }
 
     #[test]
@@ -461,13 +469,13 @@ mod tests {
         git(dir, &["remote", "add", "origin", "."]);
         git(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         git(dir, &["branch", "--set-upstream-to=origin/main"]);
-        let b = branches(dir, &cancel()).unwrap();
+        let b = at(dir, branches).unwrap();
         assert_eq!(b.head.as_deref(), Some("main"));
         assert_eq!(b.upstream.as_deref(), Some("refs/remotes/origin/main"));
         assert_eq!(b.local, ["refs/heads/fix/x", "refs/heads/main"]);
         assert_eq!(b.cards, ["refs/heads/card/a1"]);
         assert_eq!(b.remote, ["refs/remotes/origin/main"]);
-        let current = resolve(dir, Scope::Current, &cancel()).unwrap();
+        let current = resolve_at(dir, Scope::Current).unwrap();
         assert_eq!(current.revisions, ["HEAD", "refs/remotes/origin/main"]);
     }
 }

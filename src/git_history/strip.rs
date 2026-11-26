@@ -3,14 +3,38 @@
 //! launcher's selected where-strip segment, then the pin and Refresh. One
 //! line of fixed height whatever it holds, so a change of Site never moves
 //! what is under it. The directory is cut from the left: its end names it.
+use super::git::Site;
 use super::toolbar::{self, Glyph};
 use eframe::egui;
+use std::borrow::Cow;
 
 /// Unscaled height of the strip, gap below included.
 pub(super) const STRIP_H: f32 = 30.0;
 const ROW_H: f32 = 24.0;
 const BUTTON: f32 = 22.0;
 const PAD: f32 = 6.0;
+
+/// The label's tooltip on this PC and on a Remote.
+pub(super) const LOCAL_TIP: &str = "Git runs on this PC, in this directory";
+pub(super) const REMOTE_TIP: &str = "Git runs on this Remote over ssh, in this directory there";
+pub(super) const PINNED_HINT: &str = "Pinned: stays on this Site whatever terminal is focused. \
+     Click to follow the focused terminal again.";
+pub(super) const FOLLOW_HINT: &str = "Follows the Site of the last focused terminal in this \
+     Project. Click to stay on this one.";
+
+/// The strip's directory for a Site that has none.
+const NO_DIR: &str = "no directory";
+
+/// What the strip names for `site`: `Local` or the Remote, and the
+/// directory. Borrowed, not built: this runs every frame.
+pub(super) fn label(site: Option<&Site>) -> (&str, Cow<'_, str>) {
+    match site {
+        Some(Site::Local(dir)) => ("Local", dir.to_string_lossy()),
+        Some(Site::Remote { remote, dir }) if dir.is_empty() => (remote, Cow::Borrowed(NO_DIR)),
+        Some(Site::Remote { remote, dir }) => (remote, Cow::Borrowed(dir.as_str())),
+        None => ("Local", Cow::Borrowed(NO_DIR)),
+    }
+}
 
 /// The Refresh slot: a button, or a spinner while a read is in flight.
 pub(super) enum Refresh<'a> {
@@ -28,14 +52,15 @@ pub(super) struct Strip<'a> {
     pub pin: Option<bool>,
     pub pin_hint: &'a str,
     pub refresh: Option<Refresh<'a>>,
-    /// Dim text after the label, dropped when there is no room.
-    pub note: Option<&'static str>,
 }
 
 #[derive(Default)]
 pub(super) struct Clicked {
     pub pin: bool,
     pub refresh: bool,
+    /// Where the Refresh button was drawn.
+    #[cfg(test)]
+    pub refresh_at: Option<egui::Rect>,
 }
 
 /// `name · dir`, with the front of `dir` cut to "…" until `fits` it. When
@@ -69,7 +94,6 @@ pub(super) fn cut_left(name: &str, dir: &str, fits: impl Fn(&str) -> bool) -> St
 pub(super) struct Cache {
     key: Option<Key>,
     label: Option<std::sync::Arc<egui::Galley>>,
-    note: Option<std::sync::Arc<egui::Galley>>,
     /// The label as shown.
     pub(super) shown: String,
 }
@@ -77,7 +101,6 @@ pub(super) struct Cache {
 struct Key {
     name: String,
     dir: String,
-    note: Option<&'static str>,
     room: f32,
     font: egui::FontId,
     text: egui::Color32,
@@ -105,8 +128,12 @@ pub(super) fn show(
     let mut clicked = Clicked::default();
     match &strip.refresh {
         Some(Refresh::Ready(hint)) => {
-            clicked.refresh =
-                toolbar::button(&mut ui, Glyph::Refresh, side, true, false, hint).clicked();
+            let button = toolbar::button(&mut ui, Glyph::Refresh, side, true, false, hint);
+            #[cfg(test)]
+            {
+                clicked.refresh_at = Some(button.rect);
+            }
+            clicked.refresh = button.clicked();
         }
         Some(Refresh::Reading) => {
             let (r, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
@@ -126,7 +153,6 @@ pub(super) fn show(
     let fresh = cache.key.as_ref().is_some_and(|k| {
         k.name == strip.name
             && k.dir == strip.dir
-            && k.note == strip.note
             && k.room == room
             && k.font == font
             && k.text == th.text
@@ -137,40 +163,21 @@ pub(super) fn show(
         let layout = |t: String, color| painter.layout_no_wrap(t, font.clone(), color);
         let width = |t: &str| layout(t.to_owned(), th.text).size().x + 2.0 * pad;
         let whole = format!("{} · {}", strip.name, strip.dir);
-        let whole_w = width(&whole);
-        // The note only when the whole label still fits beside it.
-        let note = strip
-            .note
-            .map(|n| layout(n.to_owned(), th.dim))
-            .filter(|g| whole_w + g.size().x + pad <= room);
-        let label_room = room - note.as_ref().map_or(0.0, |g| g.size().x + pad);
-        let shown = if whole_w <= label_room {
+        let shown = if width(&whole) <= room {
             whole
         } else {
-            cut_left(strip.name, strip.dir, |t| width(t) <= label_room)
+            cut_left(strip.name, strip.dir, |t| width(t) <= room)
         };
         cache.label = Some(layout(shown.clone(), th.text));
-        cache.note = note;
         cache.shown = shown;
         cache.key = Some(Key {
             name: strip.name.to_owned(),
             dir: strip.dir.to_owned(),
-            note: strip.note,
             room,
             font,
             text: th.text,
             dim: th.dim,
         });
-    }
-    if let Some(note) = &cache.note {
-        ui.add_space(pad);
-        let (r, response) = ui.allocate_exact_size(
-            egui::vec2(note.size().x, row.height()),
-            egui::Sense::hover(),
-        );
-        let at = egui::pos2(r.min.x, r.center().y - note.size().y / 2.0);
-        ui.painter().galley(at, note.clone(), th.dim);
-        response.on_hover_text(strip.tip);
     }
     let width = ui.available_width();
     let pill = egui::Rect::from_min_max(
@@ -228,7 +235,6 @@ mod tests {
             pin: Some(false),
             pin_hint: "",
             refresh: Some(Refresh::Ready("")),
-            note: None,
         };
         let mut draw = |width: f32, cache: &mut Cache| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 40.0));

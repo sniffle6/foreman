@@ -574,10 +574,21 @@ struct Kept {
     seen: Option<u64>,
 }
 
-const WINDOWS_REMOTE: &str = "Git windows do not work on a Windows Remote yet.";
+pub(super) const WINDOWS_REMOTE: &str = "Git windows do not work on a Windows Remote yet.";
 
-/// The strip's directory for a Site that has none.
-const NO_DIR: &str = "no directory";
+/// Why nothing can be read at `site`, known without starting an ssh: a
+/// Windows Remote, or a Remote with no directory. Both Git windows show it
+/// with no Retry.
+pub(super) fn unreadable(site: &git::Site, remotes: &[crate::remote::Remote]) -> Option<String> {
+    let git::Site::Remote { remote, dir } = site else {
+        return None;
+    };
+    match crate::remote::find(remotes, remote) {
+        _ if dir.is_empty() => Some(no_directory(remote, remotes)),
+        Ok(r) if r.shell != crate::remote::RemoteShell::Posix => Some(WINDOWS_REMOTE.to_owned()),
+        _ => None,
+    }
+}
 
 /// This PC's directory while `site` is Local.
 fn local_dir(site: &Option<git::Site>) -> Option<&Path> {
@@ -851,19 +862,7 @@ impl ChangesView {
             return;
         };
         // Known here, so there is no ssh to start.
-        let stuck = match &site {
-            git::Site::Remote { remote, dir } => {
-                let remotes = &crate::config::live(ctx).remotes;
-                match crate::remote::find(remotes, remote) {
-                    _ if dir.is_empty() => Some(no_directory(remote, remotes)),
-                    Ok(r) if r.shell != crate::remote::RemoteShell::Posix => {
-                        Some(WINDOWS_REMOTE.to_owned())
-                    }
-                    _ => None,
-                }
-            }
-            git::Site::Local(_) => None,
-        };
+        let stuck = unreadable(&site, &crate::config::live(ctx).remotes);
         self.stuck = stuck.is_some();
         if let Some(why) = stuck {
             self.request = None;
@@ -1236,21 +1235,12 @@ impl ChangesView {
     /// The Site strip: where git runs, the pin, and Refresh (a spinner while
     /// a read the user waits on is in flight).
     fn strip(&mut self, ui: &mut egui::Ui, rect: egui::Rect, zoom: crate::view_scale::ViewScale) {
-        use std::borrow::Cow;
-        // Borrowed, not built: this runs every frame.
-        let (name, dir): (&str, Cow<str>) = match &self.site {
-            Some(git::Site::Local(dir)) => ("Local", dir.to_string_lossy()),
-            Some(git::Site::Remote { remote, dir }) if dir.is_empty() => {
-                (remote, Cow::Borrowed(NO_DIR))
-            }
-            Some(git::Site::Remote { remote, dir }) => (remote, Cow::Borrowed(dir.as_str())),
-            None => ("Local", Cow::Borrowed(NO_DIR)),
-        };
+        let (name, dir) = strip::label(self.site.as_ref());
         let on_remote = remote_name(&self.site).is_some();
         let tip = if on_remote {
-            "Git runs on this Remote over ssh, in this directory there"
+            strip::REMOTE_TIP
         } else {
-            "Git runs on this PC, in this directory"
+            strip::LOCAL_TIP
         };
         let refresh_hint = match on_remote {
             true => {
@@ -1262,9 +1252,9 @@ impl ChangesView {
         };
         let reading = self.request.as_ref().is_some_and(|r| !r.quiet);
         let pin_hint = if self.pinned {
-            "Pinned: stays on this Site whatever terminal is focused. Click to follow the focused terminal again."
+            strip::PINNED_HINT
         } else {
-            "Follows the Site of the last focused terminal in this Project. Click to stay on this one."
+            strip::FOLLOW_HINT
         };
         let bar = Strip {
             name,
@@ -1277,7 +1267,6 @@ impl ChangesView {
             } else {
                 strip::Refresh::Ready(refresh_hint)
             }),
-            note: None,
         };
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         zoom.apply(&mut ui);

@@ -164,8 +164,13 @@ pub enum ContentSnap {
     /// `.foreman/tasks`, so there is nothing to snapshot but the fact that
     /// the window was open. Old workspace files simply lack this variant.
     Plan,
-    /// Restore against the owning project directory, without cached Git data.
-    GitHistory,
+    /// The Git History window; restore re-reads the history.
+    GitHistory {
+        /// As `GitChanges`'s: the Site it is pinned to, absent while it
+        /// follows, so files from before History followed Sites load.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<PinSnap>,
+    },
     /// The Git Changes window; restore re-reads the working tree.
     GitChanges {
         /// The Site it is pinned to. Absent while it follows the focused

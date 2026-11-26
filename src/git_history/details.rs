@@ -1,7 +1,6 @@
 //! Selected-commit details: cancellable read-only Git queries and a virtualized file tree.
 use super::file_tree::{self, ChangedFile, FileTree, MenuItem, TreeEvent};
 use super::*;
-use std::path::Path;
 
 // -z keeps tabs, newlines, quoting, and rename pairs unambiguous. Decode only
 // after splitting; paths need not be UTF-8 to preserve the record boundaries.
@@ -65,51 +64,72 @@ impl Details {
     }
 }
 
-// Runs only on a worker. The shared helper drains the pipes and kills/reaps on
-// cancel or timeout; this maps its errors to the pane's existing messages.
-fn git_output(cwd: &Path, args: &[&str], cancel: &Arc<AtomicBool>) -> Result<Vec<u8>, String> {
-    git::output(
-        &git::Site::Local(cwd.into()),
-        args,
-        cancel,
-        32 * 1024 * 1024,
-        Duration::from_secs(30),
-    )
-    .map_err(|e| match e {
+/// What the pane says for a failed read.
+fn read_error(e: git::GitError) -> String {
+    match e {
         git::GitError::Cancelled | git::GitError::TimedOut => {
             "Git details cancelled or timed out".to_owned()
         }
         git::GitError::TooLarge => "Commit details exceed the 32 MiB display limit".into(),
+        // A Remote's reads before the last carry no stderr.
+        git::GitError::Failed(stderr) if stderr.is_empty() => "Cannot read commit details".into(),
         git::GitError::Failed(stderr) => format!("Cannot read commit details: {stderr}"),
         other => other.to_string(),
-    })
+    }
 }
 
-fn load(cwd: &Path, hash: &str, cancel: &Arc<AtomicBool>) -> Result<Details, String> {
+const CAP: usize = 32 * 1024 * 1024;
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Line-separated (an ident, a date and parent ids hold no line break; the
+/// message is last), so it reads the same as a Remote's text answer, which
+/// cannot carry a NUL. The final `.` keeps the message's own end.
+const METADATA: &str = "--format=%H%n%an <%ae>%n%aI%n%P%n%B%n.";
+
+/// Worker-only. Three reads over `reads`: one ssh on a Remote.
+fn load(mut reads: git::Reads, hash: &str) -> Result<Details, String> {
     // Only object ids obtained from the timeline may be used as revision args.
     if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid commit id".into());
     }
-    let metadata = git_output(
-        cwd,
-        &[
-            "show",
-            "--no-patch",
-            "--no-color",
-            "--no-show-signature",
-            "--encoding=UTF-8",
-            "--format=%H%x00%an <%ae>%x00%aI%x00%P%x00%B",
-            hash,
-            "--",
-        ],
-        cancel,
-    )?;
+    let metadata = reads
+        .read(
+            &[
+                "show",
+                "--no-patch",
+                "--no-color",
+                "--no-show-signature",
+                "--encoding=UTF-8",
+                METADATA,
+                hash,
+                "--",
+            ],
+            CAP,
+        )
+        .map_err(read_error)?;
     let metadata = String::from_utf8_lossy(&metadata);
-    let fields: Vec<_> = metadata.splitn(5, '\0').collect();
+    let fields: Vec<_> = metadata
+        .trim_end_matches('\n')
+        .strip_suffix('.')
+        .map(|m| m.splitn(5, '\n').collect())
+        .unwrap_or_default();
     if fields.len() != 5 {
         return Err("Git returned incomplete commit metadata".into());
     }
     let parents: Vec<_> = fields[3].split_whitespace().collect();
+    let branches = reads
+        .read(
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "--contains",
+                hash,
+                "refs/heads/",
+                "refs/remotes/",
+            ],
+            CAP,
+        )
+        .map_err(read_error)?;
     let mut args = vec![
         "diff-tree",
         "--no-commit-id",
@@ -126,19 +146,7 @@ fn load(cwd: &Path, hash: &str, cancel: &Arc<AtomicBool>) -> Result<Details, Str
         args.push(parent);
     }
     args.extend([hash, "--"]);
-    let files = parse_files(&git_output(cwd, &args, cancel)?)?;
-    let branches = git_output(
-        cwd,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short)",
-            "--contains",
-            hash,
-            "refs/heads/",
-            "refs/remotes/",
-        ],
-        cancel,
-    )?;
+    let files = parse_files(&reads.last(&args, CAP).map_err(read_error)?)?;
     Ok(Details {
         hash: fields[0].into(),
         author: fields[1].into(),
@@ -219,7 +227,8 @@ impl DetailsView {
     pub(super) fn selected(&self) -> Option<&str> {
         self.request.as_ref().map(|r| r.hash.as_str())
     }
-    pub(super) fn select(&mut self, cwd: PathBuf, hash: String, ctx: egui::Context) {
+    /// Read `hash`'s details at `site` on a worker.
+    pub(super) fn select(&mut self, site: Site, hash: String, ctx: egui::Context) {
         if self.selected() == Some(&hash) {
             return;
         }
@@ -229,7 +238,7 @@ impl DetailsView {
         let stop = cancel.clone();
         let revision = hash.clone();
         std::thread::spawn(move || {
-            let result = load(&cwd, &revision, &stop);
+            let result = load(git::Reads::new(&site, &stop, TIMEOUT), &revision);
             if !stop.load(Ordering::Relaxed) {
                 let _ = tx.send(result);
                 ctx.request_repaint();
@@ -427,6 +436,7 @@ impl DetailsView {
 mod tests {
     use super::*;
     use crate::git_history::tests::git;
+    use std::path::Path;
 
     fn fixture() -> Details {
         let files = parse_files(b"A\0src/added.rs\0M\0src/modified.rs\0D\0removed.rs\0").unwrap();
@@ -556,7 +566,7 @@ mod tests {
                 .selected(),
             [1]
         );
-        view.select(PathBuf::new(), "different".into(), ctx.clone());
+        view.select(Site::Local(PathBuf::new()), "different".into(), ctx.clone());
         assert!(view.result.is_none());
         assert!(view.tree_fraction.is_some());
         view.clear();
@@ -589,9 +599,14 @@ mod tests {
         git(repo.path(), &["config", "commit.gpgsign", "false"]);
         repo
     }
+    fn load_at(dir: &Path, hash: &str, cancel: bool) -> Result<Details, String> {
+        let cancel = Arc::new(AtomicBool::new(cancel));
+        let site = Site::Local(dir.to_path_buf());
+        load(git::Reads::new(&site, &cancel, TIMEOUT), hash)
+    }
     fn read(dir: &Path, rev: &str) -> Details {
         let hash = git(dir, &["rev-parse", rev]);
-        load(dir, &hash, &Arc::new(AtomicBool::new(false))).unwrap()
+        load_at(dir, &hash, false).unwrap()
     }
 
     #[test]
@@ -707,9 +722,9 @@ mod tests {
         let details = read(dir, "HEAD");
         assert!(details.tree.files.is_empty());
         assert!(details.branches.is_empty());
-        assert!(load(dir, &"0".repeat(40), &Arc::new(AtomicBool::new(false))).is_err());
-        assert!(load(dir, "--bad-revision", &Arc::new(AtomicBool::new(false))).is_err());
-        assert!(load(dir, &details.hash, &Arc::new(AtomicBool::new(true))).is_err());
+        assert!(load_at(dir, &"0".repeat(40), false).is_err());
+        assert!(load_at(dir, "--bad-revision", false).is_err());
+        assert!(load_at(dir, &details.hash, true).is_err());
     }
 
     #[test]
@@ -722,7 +737,11 @@ mod tests {
             cancel: cancel.clone(),
             receiver,
         });
-        view.select(PathBuf::new(), "new".into(), egui::Context::default());
+        view.select(
+            Site::Local(PathBuf::new()),
+            "new".into(),
+            egui::Context::default(),
+        );
         assert!(cancel.load(Ordering::Relaxed));
         assert_eq!(view.selected(), Some("new"));
         // Dropping the obsolete receiver happens off-thread; any queued result
@@ -736,5 +755,81 @@ mod tests {
             .recv_timeout(crate::git_history::BACKGROUND_DEADLINE)
             .unwrap();
         assert!(matches!(result, Err(e) if e == "Invalid commit id"));
+    }
+
+    /// A commit selection on a Remote is one link of three reads, and reads
+    /// what Local reads: a root, a rename with a message that keeps its
+    /// own spacing, an empty message, a merge. Run for real under a local
+    /// `sh` standing in for ssh; skips when there is none.
+    #[test]
+    fn details_read_over_one_link_exactly_as_they_read_locally() {
+        let repo = repo();
+        let dir = repo.path();
+        std::fs::write(dir.join("old name.txt"), "rename me\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Root"]);
+        git(dir, &["mv", "old name.txt", "new name.txt"]);
+        git(
+            dir,
+            &[
+                "commit",
+                "--cleanup=verbatim",
+                "-m",
+                "  Indented 日本語\n\n\tBody.\n\n",
+            ],
+        );
+        git(dir, &["branch", "topic"]);
+        git(
+            dir,
+            &[
+                "commit",
+                "--allow-empty",
+                "--allow-empty-message",
+                "--cleanup=verbatim",
+                "-m",
+                "",
+            ],
+        );
+        git(dir, &["checkout", "-q", "topic"]);
+        std::fs::write(dir.join("topic.txt"), "topic").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "Topic"]);
+        git(dir, &["checkout", "-q", "main"]);
+        git(dir, &["merge", "--no-ff", "topic", "-m", "Merge"]);
+        let home = dir.parent().unwrap();
+        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("git.log");
+        for rev in ["HEAD~3", "HEAD~2", "HEAD~1", "HEAD"] {
+            let hash = git(dir, &["rev-parse", rev]);
+            let Some(link) = crate::git_history::tests::dialogue_over_sh(home, &leaf, &log) else {
+                return;
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let there = load(git::Reads::over(link, &stop, TIMEOUT), &hash).unwrap();
+            let here = load_at(dir, &hash, false).unwrap();
+            let files = |d: &Details| -> Vec<(char, String, Option<String>)> {
+                d.tree
+                    .files
+                    .iter()
+                    .map(|f| (f.status, f.path.clone(), f.previous.clone()))
+                    .collect()
+            };
+            assert_eq!(
+                (&there.hash, &there.author, &there.date, &there.message),
+                (&here.hash, &here.author, &here.date, &here.message),
+                "{rev}"
+            );
+            assert_eq!(
+                (&there.branches, there.merge, &there.parent, files(&there)),
+                (&here.branches, here.merge, &here.parent, files(&here)),
+                "{rev}"
+            );
+            let ran = std::fs::read_to_string(&log).unwrap_or_default();
+            assert_eq!(ran.lines().count(), 3, "{rev}: {ran}");
+        }
+        let message = |rev: &str| read(dir, rev).message;
+        assert_eq!(message("HEAD~2"), "  Indented 日本語\n\n\tBody.");
+        assert_eq!(message("HEAD~1"), "");
     }
 }

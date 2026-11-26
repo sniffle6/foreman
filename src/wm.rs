@@ -1108,9 +1108,11 @@ impl WindowManager {
                     Content::Chat(_) => ContentSnap::Chat,
                     Content::Board(_) => ContentSnap::Board,
                     Content::Plan(_) => ContentSnap::Plan,
-                    Content::GitHistory(_) => ContentSnap::GitHistory,
+                    Content::GitHistory(view) => ContentSnap::GitHistory {
+                        pinned: pin_snap(view.pinned(), view.site()),
+                    },
                     Content::GitChanges(view) => ContentSnap::GitChanges {
-                        pinned: pin_snap(view),
+                        pinned: pin_snap(view.pinned(), view.site()),
                     },
                     Content::GitDiff(view) => {
                         let t = view.target().expect("target-less diff filtered above");
@@ -1467,22 +1469,17 @@ impl WindowManager {
                         );
                         Content::GitDiff(view)
                     }
-                    ContentSnap::GitHistory => {
-                        Content::GitHistory(crate::git_history::HistoryView::new(self.cwd.clone()))
+                    ContentSnap::GitHistory { pinned } => {
+                        let mut view = crate::git_history::HistoryView::new(self.cwd.clone());
+                        if let Some(pin) = pinned {
+                            view.restore_pin(pinned_site(pin, view.local()));
+                        }
+                        Content::GitHistory(view)
                     }
                     ContentSnap::GitChanges { pinned } => {
                         let mut view = crate::git_history::ChangesView::new(self.cwd.clone());
                         if let Some(pin) = pinned {
-                            let site = match pin {
-                                crate::workspace::PinSnap::Local => view.local(),
-                                crate::workspace::PinSnap::Remote { remote, dir } => {
-                                    Some(crate::git_history::Site::Remote {
-                                        remote: remote.clone(),
-                                        dir: dir.clone(),
-                                    })
-                                }
-                            };
-                            view.restore_pin(site);
+                            view.restore_pin(pinned_site(pin, view.local()));
                         }
                         Content::GitChanges(view)
                     }
@@ -4018,10 +4015,13 @@ impl WindowManager {
                 "plan",
                 Content::Plan(crate::plan_view::PlanView::new(Rc::clone(&self.kanban))),
             ),
-            ItemKind::GitHistory => (
-                "Git History",
-                Content::GitHistory(crate::git_history::HistoryView::new(self.cwd.clone())),
-            ),
+            ItemKind::GitHistory => {
+                let mut view = crate::git_history::HistoryView::new(self.cwd.clone());
+                if let Some(site) = &self.git_site {
+                    view.follow(site.clone());
+                }
+                ("Git History", Content::GitHistory(view))
+            }
             ItemKind::GitChanges => {
                 let mut view = crate::git_history::ChangesView::new(self.cwd.clone());
                 if let Some(site) = &self.git_site {
@@ -4230,7 +4230,7 @@ impl WindowManager {
                 crate::git_history::HistoryAct::PinToggled => {
                     self.mark_workspace_dirty();
                     let site = self.git_site.clone();
-                    for view in self.changes_views() {
+                    for view in self.git_views() {
                         if let Some(site) = site.clone().or_else(|| view.local()) {
                             view.follow(site);
                         }
@@ -4240,6 +4240,19 @@ impl WindowManager {
         }
     }
 
+    /// Every Git window that follows a terminal's Site: Changes and History.
+    fn git_views(&mut self) -> impl Iterator<Item = &mut dyn crate::git_history::Follows> {
+        self.windows
+            .iter_mut()
+            .flat_map(|w| w.tabs.iter_mut())
+            .filter_map(|t| match &mut t.content {
+                Content::GitChanges(view) => Some(view as &mut dyn crate::git_history::Follows),
+                Content::GitHistory(view) => Some(view as &mut dyn crate::git_history::Follows),
+                _ => None,
+            })
+    }
+
+    #[cfg(test)]
     fn changes_views(&mut self) -> impl Iterator<Item = &mut crate::git_history::ChangesView> {
         self.windows
             .iter_mut()
@@ -4250,7 +4263,7 @@ impl WindowManager {
             })
     }
 
-    /// Git Changes follows the Site of the last focused terminal in this
+    /// The Git windows follow the Site of the last focused terminal in this
     /// Project. Focus on anything that is not a terminal moves nothing.
     fn follow_terminal_site(&mut self, ctx: &egui::Context) {
         let focused = self
@@ -4277,7 +4290,7 @@ impl WindowManager {
         self.git_followed = Some((remote.map(str::to_owned), dir.map(str::to_owned)));
         let Some(site) = site else { return };
         self.git_site = Some(site.clone());
-        for view in self.changes_views() {
+        for view in self.git_views() {
             view.follow(site.clone());
         }
     }
@@ -8260,8 +8273,8 @@ impl WindowManager {
                     session
                         .agent_state_mut()
                         .apply(event.source_agent, event.hook_event);
-                    // An agent on a Remote finished: what it changed is
-                    // what Git Changes on that Remote shows.
+                    // An agent on a Remote finished: what it changed (and
+                    // committed) is what the Git windows there show.
                     use crate::agent_state::AgentState::Idle;
                     let settled = session
                         .remote()
@@ -8271,7 +8284,7 @@ impl WindowManager {
                         })
                         .map(str::to_owned);
                     if let Some(name) = settled {
-                        for view in self.changes_views() {
+                        for view in self.git_views() {
                             view.remote_settled(&name);
                         }
                     }
@@ -10988,9 +11001,12 @@ fn terminal_site(
     })
 }
 
-/// What a Git Changes window saves: its Site only when pinned.
-fn pin_snap(view: &crate::git_history::ChangesView) -> Option<crate::workspace::PinSnap> {
-    view.pinned().then(|| match view.site() {
+/// What a Git window saves: its Site only when pinned.
+fn pin_snap(
+    pinned: bool,
+    site: Option<&crate::git_history::Site>,
+) -> Option<crate::workspace::PinSnap> {
+    pinned.then(|| match site {
         Some(crate::git_history::Site::Remote { remote, dir }) => {
             crate::workspace::PinSnap::Remote {
                 remote: remote.clone(),
@@ -10999,6 +11015,22 @@ fn pin_snap(view: &crate::git_history::ChangesView) -> Option<crate::workspace::
         }
         _ => crate::workspace::PinSnap::Local,
     })
+}
+
+/// A saved pin's Site; Local is the Project's directory, `local`.
+fn pinned_site(
+    pin: &crate::workspace::PinSnap,
+    local: Option<crate::git_history::Site>,
+) -> Option<crate::git_history::Site> {
+    match pin {
+        crate::workspace::PinSnap::Local => local,
+        crate::workspace::PinSnap::Remote { remote, dir } => {
+            Some(crate::git_history::Site::Remote {
+                remote: remote.clone(),
+                dir: dir.clone(),
+            })
+        }
+    }
 }
 
 fn source_matches_icon(
@@ -17483,6 +17515,168 @@ mod tests {
         }
     }
 
+    fn history_view(child: &mut WindowManager) -> &mut crate::git_history::HistoryView {
+        child
+            .windows
+            .iter_mut()
+            .flat_map(|w| w.tabs.iter_mut())
+            .find_map(|t| match &mut t.content {
+                Content::GitHistory(v) => Some(v),
+                _ => None,
+            })
+            .expect("a Git History window")
+    }
+
+    fn history_site(child: &mut WindowManager) -> Option<crate::git_history::Site> {
+        history_view(child).site().cloned()
+    }
+
+    /// Git History follows terminal focus as Git Changes does: an unpinned
+    /// window moves, a pinned one stays, focus on a Git window moves
+    /// nothing, and a new or unpinned window takes the last focused
+    /// terminal's Site. Each window keeps its own pin.
+    #[test]
+    fn git_history_follows_terminal_focus_unless_pinned() {
+        let ctx = egui::Context::default();
+        seed_desk_remote(&ctx);
+        let mut wm = WindowManager::new();
+        let (pid, remote_tid) = project_focused_on_desk(&mut wm, &ctx);
+        let child = wm.project_child_mut(pid).unwrap();
+        let local_tid = child.add_terminal(Shell::Cmd, &ctx).expect("cmd spawns");
+        let local = crate::git_history::Site::Local(PathBuf::from(r"H:\src\app"));
+        child.open_git_history_window();
+        let history = child.focused.unwrap();
+        child.open_git_changes_window();
+        assert_eq!(
+            history_site(child),
+            Some(local.clone()),
+            "nothing followed yet"
+        );
+        child.focus(remote_tid);
+        child.follow_terminal_site(&ctx);
+        assert_eq!(history_site(child), Some(on_desk("/tmp")));
+        assert_eq!(changes_site(child), Some(on_desk("/tmp")));
+        // Focus on the Git window itself: nothing moves.
+        child.focus(history);
+        child.follow_terminal_site(&ctx);
+        assert_eq!(history_site(child), Some(on_desk("/tmp")));
+        // Pinned on the Remote: Local focus moves Changes, not History.
+        child.take_workspace_dirty();
+        history_view(child).pin();
+        child.drain_history_acts();
+        assert!(child.take_workspace_dirty(), "pinning saves the workspace");
+        child.focus(local_tid);
+        child.follow_terminal_site(&ctx);
+        assert_eq!(history_site(child), Some(on_desk("/tmp")));
+        assert_eq!(changes_site(child), Some(local.clone()));
+        // Unpinned: it takes the last focused terminal's Site at once.
+        child.take_workspace_dirty();
+        history_view(child).unpin();
+        child.drain_history_acts();
+        assert!(
+            child.take_workspace_dirty(),
+            "unpinning saves the workspace"
+        );
+        assert_eq!(history_site(child), Some(local.clone()));
+        // A new window opens on the last focused terminal's Site.
+        child.focus(remote_tid);
+        child.follow_terminal_site(&ctx);
+        child.close(history);
+        child.open_git_history_window();
+        assert_eq!(history_site(child), Some(on_desk("/tmp")));
+    }
+
+    /// A commit's diff opened from History on a Remote carries that Site to
+    /// the Diff window, not this PC's directory.
+    #[test]
+    fn a_diff_opened_from_remote_history_reads_there() {
+        let ctx = egui::Context::default();
+        seed_desk_remote(&ctx);
+        let mut wm = WindowManager::new();
+        let (pid, remote_tid) = project_focused_on_desk(&mut wm, &ctx);
+        let child = wm.project_child_mut(pid).unwrap();
+        child.open_git_history_window();
+        child.focus(remote_tid);
+        child.follow_terminal_site(&ctx);
+        let target = crate::git_history::DiffTarget {
+            stage: crate::git_history::Stage::Commit,
+            commit: "a".repeat(40),
+            parent: None,
+            status: 'A',
+            old_path: None,
+            path: "src/a.rs".into(),
+            merge: false,
+        };
+        // What a double click in the details pane records.
+        let view = history_view(child);
+        let site = view.site().cloned();
+        view.acts
+            .push(crate::git_history::HistoryAct::OpenDiff(target, site));
+        child.drain_history_acts();
+        let diff = child
+            .windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .find_map(|t| match &t.content {
+                Content::GitDiff(v) => Some(v.site().cloned()),
+                _ => None,
+            })
+            .expect("a Diff window");
+        assert_eq!(diff, Some(on_desk("/tmp")));
+    }
+
+    /// The pin is saved with the History window as with Changes: Remote and
+    /// Local pins round trip, an unpinned window saves exactly what it did
+    /// before, and a file from before History followed loads unpinned.
+    #[test]
+    fn git_history_saves_its_pin_and_only_its_pin() {
+        let ctx = egui::Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let round_trip = |pin: Option<Option<crate::git_history::Site>>| {
+            let mut m = kanban_desktop(tmp.path().to_path_buf());
+            let pid = m.windows[0].id;
+            let child = m.project_child_mut(pid).unwrap();
+            child.open_git_history_window();
+            if let Some(site) = pin {
+                history_view(child).restore_pin(site);
+            }
+            let json = serde_json::to_string(&m.capture_workspace()).unwrap();
+            let mut back = WindowManager::new().as_desktop();
+            back.apply_workspace(&serde_json::from_str(&json).unwrap(), &ctx);
+            let id = back.windows.iter().find(|w| w.is_project()).unwrap().id;
+            let view = history_view(back.project_child_mut(id).unwrap());
+            (json, view.site().cloned(), view.pinned())
+        };
+        let local = crate::git_history::Site::Local(tmp.path().to_path_buf());
+        let (json, site, pinned) = round_trip(None);
+        assert!(json.contains(r#"{"kind":"GitHistory"}"#), "{json}");
+        assert!(!json.contains("pinned"));
+        assert_eq!((site, pinned), (Some(local.clone()), false));
+        let (json, site, pinned) = round_trip(Some(Some(on_desk("~/my app"))));
+        assert!(
+            json.contains(r#""pinned":{"on":"Remote","remote":"desk","dir":"~/my app"}"#),
+            "{json}"
+        );
+        assert_eq!((site, pinned), (Some(on_desk("~/my app")), true));
+        let (json, site, pinned) = round_trip(Some(Some(local.clone())));
+        assert!(json.contains(r#""pinned":{"on":"Local"}"#), "{json}");
+        assert_eq!((site, pinned), (Some(local), true));
+        // A Remote that is gone by now stays pinned there.
+        let gone = crate::git_history::Site::Remote {
+            remote: "gone".into(),
+            dir: "~/app".into(),
+        };
+        let (_, site, pinned) = round_trip(Some(Some(gone.clone())));
+        assert_eq!((site, pinned), (Some(gone), true));
+        // An old file: the unit variant's shape.
+        let old: crate::workspace::ContentSnap =
+            serde_json::from_str(r#"{"kind":"GitHistory"}"#).unwrap();
+        assert!(matches!(
+            old,
+            crate::workspace::ContentSnap::GitHistory { pinned: None }
+        ));
+    }
+
     #[test]
     fn a_terminal_site_is_its_remote_directory_or_the_project() {
         let remotes = [crate::remote::Remote {
@@ -17648,8 +17842,8 @@ mod tests {
         assert_eq!(diff_site(child), Some(local));
     }
 
-    /// A Remote Session going from working to idle asks Git Changes on that
-    /// Remote for a read; a prompt starting asks nothing.
+    /// A Remote Session going from working to idle asks the Git windows on
+    /// that Remote for a read; a prompt starting asks nothing.
     #[test]
     fn an_idle_remote_agent_asks_git_changes_for_a_read() {
         use crate::agent_state::HookEvent;
@@ -17662,6 +17856,7 @@ mod tests {
         let term = child.terminal_session(tid).unwrap().term_id();
         let tag = child.tag.clone();
         child.open_git_changes_window();
+        child.open_git_history_window();
         child.focus(tid);
         child.follow_terminal_site(&ctx);
         assert_eq!(changes_site(child), Some(on_desk("/tmp")));
@@ -17674,11 +17869,14 @@ mod tests {
             terminal_id: term_tag(term),
             prompt: None,
         };
-        let due = |child: &mut WindowManager| child.changes_views().next().unwrap().read_due();
+        let due = |child: &mut WindowManager| {
+            let changes = child.changes_views().next().unwrap().read_due();
+            (changes, history_view(child).read_due())
+        };
         assert!(child.apply_hook_event(&event(HookEvent::UserPromptSubmit)));
-        assert!(!due(child), "starting work reads nothing");
+        assert_eq!(due(child), (false, false), "starting work reads nothing");
         assert!(child.apply_hook_event(&event(HookEvent::Stop)));
-        assert!(due(child), "an idle agent there reads it");
+        assert_eq!(due(child), (true, true), "an idle agent there reads both");
     }
 
     /// The pin is saved with the window: a Remote pin and a Local pin round

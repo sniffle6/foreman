@@ -15,7 +15,7 @@ pub(crate) mod watch;
 pub use changes::ChangesView;
 pub use diff_view::{DiffTarget, DiffView, Stage};
 pub(crate) use git::Site;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -418,13 +418,15 @@ impl Drop for Stream {
     }
 }
 impl Stream {
-    fn start(cwd: PathBuf, scope: scope::Scope, ctx: egui::Context) -> Self {
+    fn start(site: Site, scope: scope::Scope, ctx: egui::Context) -> Self {
         let (next, requests) = mpsc::sync_channel(1);
         let (tx, pages) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let result = stream_history(cwd, scope, &requests, &tx, &stop, &ctx);
+            let reads = git::Reads::streaming(&site, &stop, scope::TIMEOUT);
+            let not_repo = not_a_repository(&site);
+            let result = stream_history(reads, scope, &not_repo, &requests, &tx, &stop, &ctx);
             if let Err(error) = result {
                 let _ = tx.send(Page {
                     rows: Vec::new(),
@@ -444,18 +446,32 @@ impl Stream {
     }
 }
 
+/// What History says where git finds no repository and says nothing (a
+/// Remote's reads carry no stderr before the log).
+fn not_a_repository(site: &Site) -> String {
+    match site {
+        Site::Local(_) => "Not a Git repository".into(),
+        Site::Remote { remote, dir } => format!("Not a Git repository on {remote}: {dir}"),
+    }
+}
+
+/// Worker-only: resolve the scope, fingerprint it, then stream `git log` a
+/// page per request. All of it over `reads`, so a Remote pays one ssh for
+/// the whole refresh, later pages included: they are read from the same
+/// log as the timeline scrolls, never asked for again.
 fn stream_history(
-    cwd: PathBuf,
+    mut reads: git::Reads,
     scope: scope::Scope,
+    not_repo: &str,
     requests: &mpsc::Receiver<()>,
     tx: &mpsc::SyncSender<Page>,
     cancel: &Arc<AtomicBool>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    let resolved = scope::resolve(&cwd, scope, cancel)?;
+    let resolved = scope::resolve(&mut reads, scope, not_repo)?;
     // Before `git log`: refs that move after this are caught by the next
     // watch event, never lost.
-    let mut fingerprint = scope::read_fingerprint(&cwd, &resolved.scope, cancel).ok();
+    let mut fingerprint = scope::read_fingerprint(&mut reads, &resolved.scope).ok();
     if resolved.revisions.is_empty() {
         // An unborn HEAD: nothing to walk, and `git log` would fail on it.
         let _ = tx.send(Page {
@@ -484,10 +500,8 @@ fn stream_history(
     ];
     args.extend(revisions.iter().map(String::as_str));
     args.push("--");
-    let (stdout, exit) = git::spawn(&git::Site::Local(cwd.clone()), &args, cancel, None)
-        .map_err(|e| e.to_string())?;
+    let (mut reader, exit) = reads.stream(&args).map_err(|e| e.to_string())?;
     let mut resolved = Some(resolved);
-    let mut reader = BufReader::new(stdout);
     let mut exit = Some(exit);
     let mut graph = Graph::default();
     // Rows `Graph::finish` laid out at EOF that did not fit the page.
@@ -562,8 +576,9 @@ impl Drop for Check {
     }
 }
 impl Check {
+    /// Both reads over one link: one ssh on a Remote.
     fn start(
-        cwd: PathBuf,
+        site: Site,
         scope: scope::Scope,
         revisions: Vec<String>,
         old: scope::Fingerprint,
@@ -573,11 +588,12 @@ impl Check {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let changed = match scope::read_fingerprint(&cwd, &scope, &stop) {
+            let mut reads = git::Reads::new(&site, &stop, scope::TIMEOUT);
+            let changed = match scope::read_fingerprint(&mut reads, &scope) {
                 Ok(now) if now.hash != old.hash => Some(
                     // Reset, rebase, a deleted branch or a tag: changed
                     // with nothing new to count.
-                    scope::new_commits(&cwd, &revisions, &old.tips, &stop).unwrap_or(0),
+                    scope::new_commits(&mut reads, &revisions, &old.tips).unwrap_or(0),
                 ),
                 _ => None,
             };
@@ -614,16 +630,61 @@ pub enum HistoryAct {
     /// Show this change in the Diff window, read at this Site (the opening
     /// window's, which the Diff window keeps); `None`: no directory.
     OpenDiff(DiffTarget, Option<Site>),
-    /// Git Changes was pinned or unpinned: save the workspace, and give an
-    /// unpinned window the last focused terminal's Site.
+    /// A Git window was pinned or unpinned: save the workspace, and give
+    /// an unpinned window the last focused terminal's Site.
     PinToggled,
+}
+
+/// A Git window that shows one Site and, unpinned, follows the last focused
+/// terminal's (`WindowManager::follow_terminal_site`).
+pub(crate) trait Follows {
+    /// A terminal's Site, taken unless pinned.
+    fn follow(&mut self, site: Site);
+    /// The Local Site, or `None` without a directory.
+    fn local(&self) -> Option<Site>;
+    /// An agent on Remote `name` went from working to idle.
+    fn remote_settled(&mut self, name: &str);
+}
+impl Follows for ChangesView {
+    fn follow(&mut self, site: Site) {
+        ChangesView::follow(self, site)
+    }
+    fn local(&self) -> Option<Site> {
+        ChangesView::local(self)
+    }
+    fn remote_settled(&mut self, name: &str) {
+        ChangesView::remote_settled(self, name)
+    }
+}
+impl Follows for HistoryView {
+    fn follow(&mut self, site: Site) {
+        HistoryView::follow(self, site)
+    }
+    fn local(&self) -> Option<Site> {
+        HistoryView::local(self)
+    }
+    fn remote_settled(&mut self, name: &str) {
+        HistoryView::remote_settled(self, name)
+    }
 }
 
 pub struct HistoryView {
     /// Recorded during `show`; the owning manager drains them after the draw.
     pub acts: Vec<HistoryAct>,
     details: details::DetailsView,
-    cwd: Option<PathBuf>,
+    /// The Project's directory on this PC: the Local Site.
+    home: Option<PathBuf>,
+    /// Where git runs; `None` is a Local Site with no directory.
+    site: Option<Site>,
+    /// Keeps `site` whatever terminal is focused.
+    pinned: bool,
+    /// An agent on this Remote went idle: check the refs on the next show.
+    due: bool,
+    /// Nothing can be read at this Site (no directory, a Windows Remote):
+    /// no ssh starts and there is no Retry.
+    stuck: bool,
+    /// The stream's first page is on its way: the strip shows a spinner.
+    reading: bool,
     stream: Option<Stream>,
     pages: Vec<Vec<Row>>,
     count: usize,
@@ -656,7 +717,9 @@ pub struct HistoryView {
     /// Whether the dropdown was open last frame, to spot it opening.
     popup_open: bool,
     filter: String,
-    /// The shared repository watch; carried across restarts.
+    /// The shared repository watch of the Local Site; carried across
+    /// restarts and Site changes, and never asked while on a Remote, which
+    /// has no watch (what `Follow::off` gives: focus drives the checks).
     follow: watch::Follow,
     strip_cache: strip::Cache,
     /// Last frame's `active`; a rising edge re-checks refs when there is no
@@ -711,7 +774,12 @@ impl HistoryView {
         Self {
             acts: Vec::new(),
             details: details::DetailsView::default(),
-            cwd,
+            site: cwd.clone().map(Site::Local),
+            home: cwd,
+            pinned: false,
+            due: false,
+            stuck: false,
+            reading: false,
             stream: None,
             pages: Vec::new(),
             count: 0,
@@ -759,6 +827,72 @@ impl HistoryView {
             pill_btn: None,
         }
     }
+    /// The Site shown; `None` for a Project with no directory.
+    pub(crate) fn site(&self) -> Option<&Site> {
+        self.site.as_ref()
+    }
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+    pub(crate) fn local(&self) -> Option<Site> {
+        self.home.clone().map(Site::Local)
+    }
+    pub(crate) fn follow(&mut self, site: Site) {
+        if !self.pinned {
+            self.set_site(Some(site));
+        }
+    }
+    /// Stay on this Site whatever is focused. The manager saves it
+    /// (`HistoryAct::PinToggled`).
+    pub(crate) fn pin(&mut self) {
+        if !std::mem::replace(&mut self.pinned, true) {
+            self.acts.push(HistoryAct::PinToggled);
+        }
+    }
+    /// Follow again: the manager saves that and hands back the last focused
+    /// terminal's Site (`HistoryAct::PinToggled`).
+    pub(crate) fn unpin(&mut self) {
+        if std::mem::take(&mut self.pinned) {
+            self.acts.push(HistoryAct::PinToggled);
+        }
+    }
+    /// A saved pin: that Site, pinned, even when its Remote is gone (the
+    /// read then says so; it never falls back to Local).
+    pub(crate) fn restore_pin(&mut self, site: Option<Site>) {
+        self.set_site(site);
+        self.pinned = true;
+    }
+    /// An agent on Remote `name` went idle: if that is the Remote shown, it
+    /// may have committed, so check the refs as a refocus would.
+    pub fn remote_settled(&mut self, name: &str) {
+        if self.remote().is_some_and(|r| r.eq_ignore_ascii_case(name)) {
+            self.due = true;
+        }
+    }
+    /// An idle agent asked for a check that has not run yet.
+    #[cfg(test)]
+    pub(crate) fn read_due(&self) -> bool {
+        self.due
+    }
+    fn remote(&self) -> Option<&str> {
+        match &self.site {
+            Some(Site::Remote { remote, .. }) => Some(remote),
+            _ => None,
+        }
+    }
+    /// Show `site` from now on: the read in flight is cancelled and a fresh
+    /// one starts on the next show, over a blank timeline (another Site's
+    /// rows are never shown under this one's strip). The scope carries
+    /// over; a branch the new Site lacks falls back to the current one.
+    fn set_site(&mut self, site: Option<Site>) {
+        if self.site == site {
+            return;
+        }
+        self.site = site;
+        self.reset(self.scope.clone(), false);
+        self.drop_stale();
+        self.label = None;
+    }
     fn request(&mut self) {
         if !self.pending
             && !self.end
@@ -770,26 +904,35 @@ impl HistoryView {
         }
     }
     fn poll(&mut self, ctx: &egui::Context, refocused: bool) {
-        let refs_gen = self
-            .follow
-            .live(self.cwd.as_deref(), ctx)
-            .map(|w| w.refs_gen());
+        // A Remote gets no watch: that is the no-watch path, focus-driven.
+        let refs_gen = match &self.site {
+            Some(Site::Local(dir)) => self.follow.live(Some(dir), ctx).map(|w| w.refs_gen()),
+            _ => None,
+        };
         if self.stream.is_none() && !self.end {
-            if let Some(cwd) = &self.cwd {
+            // Known here, so there is no ssh to start.
+            let stuck = match &self.site {
+                None => Some("This project has no directory".to_owned()),
+                Some(site) => changes::unreadable(site, &crate::config::live(ctx).remotes),
+            };
+            self.stuck = stuck.is_some();
+            if let Some(why) = stuck {
+                self.error = Some(why);
+                self.end = true;
+            } else if let Some(site) = &self.site {
                 // Everything after this generation is checked against the
                 // fingerprint the stream is about to take.
                 self.refs_seen = refs_gen;
-                self.stream = Some(Stream::start(cwd.clone(), self.scope.clone(), ctx.clone()));
+                self.stream = Some(Stream::start(site.clone(), self.scope.clone(), ctx.clone()));
+                self.reading = true;
                 self.request();
-            } else {
-                self.error = Some("This project has no directory".into());
-                self.end = true;
             }
         }
         if let Some(stream) = &self.stream {
             match stream.pages.try_recv() {
                 Ok(page) => {
                     self.drop_stale();
+                    self.reading = false;
                     self.pending = false;
                     self.end = page.end;
                     self.error = page.error;
@@ -808,6 +951,7 @@ impl HistoryView {
                 }
                 Err(mpsc::TryRecvError::Disconnected) if !self.end => {
                     self.drop_stale();
+                    self.reading = false;
                     self.pending = false;
                     self.end = true;
                     self.error = Some("Git history worker stopped".into());
@@ -846,12 +990,18 @@ impl HistoryView {
             Some(generation) => self.refs_seen != Some(generation),
             None => refocused,
         };
-        if due && let (Some(old), Some(cwd)) = (&self.fingerprint, &self.cwd) {
+        // A Remote read that failed (unreachable, say) is read again, as
+        // Git Changes reads again on focus; it has no fingerprint to check.
+        if due && self.remote().is_some() && self.end && self.error.is_some() && !self.stuck {
+            self.restart(ctx, self.scope.clone(), false);
+            return;
+        }
+        if due && let (Some(old), Some(site)) = (&self.fingerprint, &self.site) {
             if refs_gen.is_some() {
                 self.refs_seen = refs_gen;
             }
             self.check = Some(Check::start(
-                cwd.clone(),
+                site.clone(),
                 self.scope.clone(),
                 self.revisions.clone(),
                 old.clone(),
@@ -864,9 +1014,17 @@ impl HistoryView {
     /// details pane keeps its width. A scope change keeps the selected
     /// commit (it is still a valid commit); Refresh clears it.
     fn restart(&mut self, ctx: &egui::Context, scope: scope::Scope, keep_selection: bool) {
-        let cwd = self.cwd.clone();
+        self.reset(scope, keep_selection);
+        ctx.request_repaint();
+    }
+    /// [`restart`](Self::restart) without the repaint.
+    fn reset(&mut self, scope: scope::Scope, keep_selection: bool) {
         let generation = self.generation + 1;
-        let mut old = std::mem::replace(self, Self::new(cwd));
+        let fresh = Self::new(self.home.clone());
+        let mut old = std::mem::replace(self, fresh);
+        self.site = old.site.take();
+        self.pinned = old.pinned;
+        self.acts = std::mem::take(&mut old.acts);
         self.details_w = old.details_w;
         self.follow = std::mem::take(&mut old.follow);
         self.was_active = old.was_active;
@@ -885,7 +1043,6 @@ impl HistoryView {
         }
         std::thread::spawn(move || drop(old));
         self.generation = generation;
-        ctx.request_repaint();
     }
     /// The new read has its first page: retire the held rows off the GUI
     /// thread.
@@ -902,15 +1059,21 @@ impl HistoryView {
     fn load_branches(&mut self, ctx: &egui::Context) {
         self.filter.clear();
         self.branch_rx = None;
-        let Some(cwd) = self.cwd.clone() else {
+        let Some(site) = self.site.clone() else {
             self.branches = Some(Err("This project has no directory".into()));
             return;
         };
+        if self.stuck {
+            self.branches = self.error.clone().map(Err);
+            return;
+        }
         self.branches = None;
         let (tx, rx) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(scope::branches(&cwd, &Arc::new(AtomicBool::new(false))));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut reads = git::Reads::new(&site, &cancel, scope::TIMEOUT);
+            let _ = tx.send(scope::branches(&mut reads));
             ctx.request_repaint();
         });
         self.branch_rx = Some(rx);
@@ -1001,31 +1164,67 @@ impl HistoryView {
         }
         pick
     }
-    /// The Site strip. History reads this PC only for now, and says so
-    /// even while Git Changes beside it shows a Remote.
-    fn strip(&mut self, ui: &mut egui::Ui, rect: egui::Rect, zoom: crate::view_scale::ViewScale) {
-        let dir = self
-            .cwd
-            .as_ref()
-            .map_or(std::borrow::Cow::Borrowed("no directory"), |d| {
-                d.to_string_lossy()
-            });
+    /// The Site strip: where git runs, the pin, and Refresh (a spinner while
+    /// the first page of a read, or a Remote's ref check, is on its way).
+    /// Returns whether Refresh was clicked.
+    fn strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        zoom: crate::view_scale::ViewScale,
+    ) -> bool {
+        let (name, dir) = strip::label(self.site.as_ref());
+        let on_remote = self.remote().is_some();
+        let refresh_hint = match on_remote {
+            true => {
+                "Read the history there again (one ssh connection). Also re-checks \
+                 when this window is focused and when an agent there goes idle."
+            }
+            false if self.follow.down() => refresh_hint(true),
+            false => "Read the history again. It also updates when refs move.",
+        };
+        let reading = self.reading || (on_remote && self.check.is_some());
         let bar = strip::Strip {
-            name: "Local",
+            name,
             dir: &dir,
-            tip: "Git History reads this PC's checkout only. History on a Remote is not built yet; \
-                  Git Changes can follow a Remote.",
-            pin: None,
-            pin_hint: "",
-            refresh: None,
-            note: Some("History is this PC only"),
+            tip: if on_remote {
+                strip::REMOTE_TIP
+            } else {
+                strip::LOCAL_TIP
+            },
+            pin: Some(self.pinned),
+            pin_hint: if self.pinned {
+                strip::PINNED_HINT
+            } else {
+                strip::FOLLOW_HINT
+            },
+            refresh: Some(if reading {
+                strip::Refresh::Reading
+            } else {
+                strip::Refresh::Ready(refresh_hint)
+            }),
         };
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         zoom.apply(&mut ui);
-        strip::show(&mut ui, rect, &bar, zoom.factor(), &mut self.strip_cache);
+        let clicked = strip::show(&mut ui, rect, &bar, zoom.factor(), &mut self.strip_cache);
+        #[cfg(test)]
+        {
+            self.refresh_btn = clicked.refresh_at.unwrap_or(egui::Rect::NOTHING);
+            self.header_button_h = self.refresh_btn.height();
+        }
+        if clicked.pin {
+            if self.pinned {
+                self.unpin();
+            } else {
+                self.pin();
+            }
+        }
+        clicked.refresh
     }
     pub fn show(&mut self, ui: &mut egui::Ui, rect: egui::Rect, active: bool, base: egui::Id) {
-        let refocused = active && !self.was_active;
+        // An idle agent on the Remote shown asks what a refocus asks.
+        let settled = std::mem::take(&mut self.due);
+        let refocused = active && !self.was_active || settled;
         self.was_active = active;
         self.poll(ui.ctx(), refocused);
         let th = crate::theme::live(ui.ctx());
@@ -1035,7 +1234,8 @@ impl HistoryView {
         self.scale = s;
         ui.painter().rect_filled(rect, 0.0, th.bg);
         let outer = rect.shrink(zoom.px(8.0));
-        self.strip(ui, outer, zoom);
+        let refresh = self.strip(ui, outer, zoom);
+        let on_remote = self.remote().is_some();
         let body = egui::Rect::from_min_max(
             egui::pos2(
                 outer.left(),
@@ -1051,7 +1251,6 @@ impl HistoryView {
         );
         child.set_clip_rect(rect.intersect(ui.clip_rect()));
         zoom.apply(&mut child);
-        let mut refresh = false;
         let mut reload = false;
         let mut pick = None;
         #[cfg(test)]
@@ -1105,19 +1304,6 @@ impl HistoryView {
                 }
                 reload |= pill.clicked();
             }
-            // A live watch keeps the timeline current (the pill, or a silent
-            // re-read at the top); Refresh is only for when it can't.
-            if self.follow.down() || self.error.is_some() {
-                let button = ui
-                    .button("Refresh")
-                    .on_hover_text(refresh_hint(self.follow.down()));
-                #[cfg(test)]
-                {
-                    self.header_button_h = button.rect.height();
-                    self.refresh_btn = button.rect;
-                }
-                refresh = button.clicked();
-            }
         });
         if refresh || reload {
             // The pill keeps the selected commit; Refresh starts clean.
@@ -1128,6 +1314,26 @@ impl HistoryView {
             && scope != self.scope
         {
             self.restart(child.ctx(), scope, true);
+            return;
+        }
+        // On a Remote: the text as ssh or git printed it, to copy, and Retry.
+        // Nothing of an earlier timeline stays under it.
+        if on_remote && let Some(error) = &self.error {
+            child.add(
+                egui::Label::new(egui::RichText::new(error.as_str()).color(th.text))
+                    .wrap()
+                    .selectable(true),
+            );
+            if !self.stuck {
+                child.add_space(zoom.px(4.0));
+                let retry = child
+                    .button("Retry")
+                    .on_hover_text("Read the history on the Remote again")
+                    .clicked();
+                if retry {
+                    self.restart(child.ctx(), self.scope.clone(), false);
+                }
+            }
             return;
         }
         if let Some(error) = &self.error {
@@ -1388,9 +1594,10 @@ impl HistoryView {
             self.request();
         }
         if let Some(hash) = selected
-            && let Some(cwd) = &self.cwd
+            && let Some(site) = &self.site
         {
-            self.details.select(cwd.clone(), hash, ui.ctx().clone());
+            // One read per click, never on hover.
+            self.details.select(site.clone(), hash, ui.ctx().clone());
         }
         self.details.show(
             ui,
@@ -1399,8 +1606,9 @@ impl HistoryView {
             active,
         );
         if let Some(target) = self.details.take_open() {
-            let site = self.cwd.clone().map(Site::Local);
-            self.acts.push(HistoryAct::OpenDiff(target, site));
+            // The Diff window reads at History's Site and keeps it.
+            self.acts
+                .push(HistoryAct::OpenDiff(target, self.site.clone()));
         }
     }
 }
@@ -2301,7 +2509,11 @@ mod tests {
         );
         git(&work, &["commit", "--allow-empty", "-m", "Detached"]);
         let before = git(&work, &["status", "--porcelain=v1"]);
-        let stream = Stream::start(work.clone(), scope::Scope::All, egui::Context::default());
+        let stream = Stream::start(
+            Site::Local(work.clone()),
+            scope::Scope::All,
+            egui::Context::default(),
+        );
         stream.next.send(()).unwrap();
         let page = stream.pages.recv_timeout(BACKGROUND_DEADLINE).unwrap();
         assert!(page.end);
@@ -2316,7 +2528,11 @@ mod tests {
     fn empty_and_non_repository_results_are_distinct() {
         let repo = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
-        let stream = Stream::start(repo.path().into(), scope::Scope::Current, ctx.clone());
+        let stream = Stream::start(
+            Site::Local(repo.path().into()),
+            scope::Scope::Current,
+            ctx.clone(),
+        );
         stream.next.send(()).unwrap();
         assert!(
             stream
@@ -2327,7 +2543,7 @@ mod tests {
                 .is_some()
         );
         git(repo.path(), &["init"]);
-        let stream = Stream::start(repo.path().into(), scope::Scope::Current, ctx);
+        let stream = Stream::start(Site::Local(repo.path().into()), scope::Scope::Current, ctx);
         stream.next.send(()).unwrap();
         let page = stream.pages.recv_timeout(BACKGROUND_DEADLINE).unwrap();
         assert!(page.end && page.rows.is_empty() && page.error.is_none());
@@ -2443,7 +2659,7 @@ mod tests {
         drop(input);
         assert!(import.wait().unwrap().success());
         let stream = Stream::start(
-            repo.path().into(),
+            Site::Local(repo.path().into()),
             scope::Scope::Local,
             egui::Context::default(),
         );
@@ -2503,7 +2719,7 @@ mod tests {
         git(dir, &["add", "wip.txt"]);
         git(dir, &["stash"]);
         let read = |scope: scope::Scope| {
-            let stream = Stream::start(dir.into(), scope, egui::Context::default());
+            let stream = Stream::start(Site::Local(dir.into()), scope, egui::Context::default());
             stream.next.send(()).unwrap();
             let page = stream.pages.recv_timeout(BACKGROUND_DEADLINE).unwrap();
             assert!(page.error.is_none(), "{:?}", page.error);
@@ -2632,7 +2848,7 @@ mod tests {
         // A commit on a card branch the scope walks: one new commit.
         let pick = view.pages[0][5].commit.hash.clone();
         view.details
-            .select(dir.to_path_buf(), pick.clone(), ctx.clone());
+            .select(Site::Local(dir.to_path_buf()), pick.clone(), ctx.clone());
         git(dir, &["checkout", "-q", "-b", "card/a1"]);
         git(dir, &["commit", "--allow-empty", "-m", "card work"]);
         git(dir, &["checkout", "-q", "main"]);
@@ -2753,7 +2969,8 @@ mod tests {
         settle(&ctx, &mut view, rect, base, |v| v.end);
         assert_eq!(view.label.as_deref(), Some("main"));
         let main = view.pages[0][0].commit.hash.clone();
-        view.details.select(dir.into(), main.clone(), ctx.clone());
+        view.details
+            .select(Site::Local(dir.into()), main.clone(), ctx.clone());
 
         let btn = view.scope_btn.center();
         click_at(&ctx, &mut view, rect, base, btn);
@@ -2912,5 +3129,373 @@ mod tests {
             frame(&ctx, &mut view, rect, base, vec![]);
         }
         assert_eq!(view.drawn_graph_w, narrow);
+    }
+
+    /// A Remote's dialogue script ([`git::dialogue_script`]) under a local
+    /// `sh` standing in for ssh: in `~/<leaf>` with `HOME` at `home`, and a
+    /// `git` that logs each command to `log` before running the real one.
+    /// `None` when `sh` is not on PATH.
+    pub(super) fn dialogue_over_sh(
+        home: &std::path::Path,
+        leaf: &str,
+        log: &std::path::Path,
+    ) -> Option<std::process::Command> {
+        let have_sh = std::process::Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !have_sh {
+            eprintln!("skipped: no sh");
+            return None;
+        }
+        let _ = std::fs::remove_file(log);
+        let script = git::dialogue_script(&format!("~/{leaf}"));
+        let exec = "exec git --no-pager \"$@\" </dev/null; fi";
+        assert_eq!(script.matches(exec).count(), 1);
+        // A shell function cannot be exec'd: run it, then leave as exec would.
+        let script = script.replace(exec, "git --no-pager \"$@\" </dev/null; exit $?; fi");
+        let fake = "git() { printf '%s\\n' \"$*\" >> \"$GITLOG\"; command git \"$@\"; }\n";
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &crate::remote::posix_line(&format!("{fake}{script}"))])
+            .env("HOME", home.to_string_lossy().replace('\\', "/"))
+            .env("GITLOG", log.to_string_lossy().replace('\\', "/"));
+        Some(cmd)
+    }
+
+    /// A whole History read, every page asked for in turn as scrolling asks:
+    /// each row as (hash, lane, width, refs), or the read's error. `link`:
+    /// over that one process as a Remote reads; `None`: at `site`.
+    fn read_through(
+        link: Option<std::process::Command>,
+        site: Site,
+        scope: scope::Scope,
+    ) -> Result<Vec<(String, usize, usize, String)>, String> {
+        let (next, requests) = mpsc::sync_channel(1);
+        let (tx, pages) = mpsc::sync_channel(1);
+        let not_repo = not_a_repository(&site);
+        std::thread::spawn(move || {
+            let stop = Arc::new(AtomicBool::new(false));
+            let reads = match link {
+                Some(cmd) => git::Reads::streaming_over(cmd, &stop, scope::TIMEOUT),
+                None => git::Reads::streaming(&site, &stop, scope::TIMEOUT),
+            };
+            let ctx = egui::Context::default();
+            if let Err(error) = stream_history(reads, scope, &not_repo, &requests, &tx, &stop, &ctx)
+            {
+                let _ = tx.send(Page {
+                    rows: Vec::new(),
+                    end: true,
+                    error: Some(error),
+                    resolved: None,
+                    fingerprint: None,
+                });
+            }
+        });
+        let mut rows = Vec::new();
+        loop {
+            next.send(()).unwrap();
+            let page = pages.recv_timeout(BACKGROUND_DEADLINE).unwrap();
+            if let Some(error) = page.error {
+                return Err(error);
+            }
+            rows.extend(
+                page.rows
+                    .into_iter()
+                    .map(|r| (r.commit.hash, r.lane, r.width, r.commit.refs)),
+            );
+            if page.end {
+                return Ok(rows);
+            }
+        }
+    }
+
+    /// A History refresh on a Remote is one link: the scope's reads, the
+    /// fingerprint and the log, later pages included, all go over the one
+    /// process, and read exactly what Local reads of the same repository.
+    /// So is a ref check. Run for real under a local `sh` standing in for
+    /// ssh; skips when there is none.
+    #[test]
+    fn history_reads_over_one_link_exactly_as_it_reads_locally() {
+        use std::io::Write;
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        // Two pages of history, a card branch forking deep in the first.
+        let mut import = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["fast-import", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = import.stdin.take().unwrap();
+        for i in 0..BATCH + 19 {
+            writeln!(input, "commit refs/heads/main\nmark :{}\ncommitter Test <test@example.test> {} +0000\ndata 7\nCommit!\n", i + 1, 1_700_000_000 + i).unwrap();
+        }
+        writeln!(input, "commit refs/heads/card/x\ncommitter Test <test@example.test> 1800000000 +0000\ndata 5\nCard!\nfrom :11\n").unwrap();
+        drop(input);
+        assert!(import.wait().unwrap().success());
+        git(dir, &["reset", "-q", "--hard", "main"]);
+        git(dir, &["tag", "v1", "main~3"]);
+        let home = dir.parent().unwrap();
+        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("git.log");
+        let local = Site::Local(dir.to_path_buf());
+        let ran = || -> Vec<String> {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim_start_matches("--no-pager ").to_owned())
+                .collect()
+        };
+        // Current walks main alone; All takes the card too.
+        for (scope, rows) in [
+            (scope::Scope::Current, BATCH + 19),
+            (scope::Scope::All, BATCH + 20),
+        ] {
+            let Some(link) = dialogue_over_sh(home, &leaf, &log) else {
+                return;
+            };
+            let there = read_through(Some(link), local.clone(), scope.clone()).unwrap();
+            let here = read_through(None, local.clone(), scope.clone()).unwrap();
+            assert_eq!(there.len(), rows, "{scope:?}");
+            assert_eq!(there, here, "{scope:?}");
+            let ran = ran();
+            // Every read of the refresh went over the one process.
+            assert_eq!(ran.first().map(String::as_str), Some("rev-parse --git-dir"));
+            assert!(ran.last().unwrap().starts_with("log "), "{ran:?}");
+            assert_eq!(ran.iter().filter(|c| c.starts_with("log ")).count(), 1);
+            assert!(
+                ran.iter().any(|c| c.starts_with("for-each-ref ")),
+                "{ran:?}"
+            );
+        }
+        // A ref check: the fingerprint, then the count, over one link.
+        let Some(link) = dialogue_over_sh(home, &leaf, &log) else {
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reads = git::Reads::over(link, &stop, scope::TIMEOUT);
+        let mut here = git::Reads::new(&local, &stop, scope::TIMEOUT);
+        let old = scope::read_fingerprint(&mut here, &scope::Scope::Local).unwrap();
+        git(dir, &["commit", "--allow-empty", "-q", "-m", "one more"]);
+        let now = scope::read_fingerprint(&mut reads, &scope::Scope::Local).unwrap();
+        assert_ne!(now.hash, old.hash);
+        let walks = ["HEAD".to_owned(), "--branches".to_owned()];
+        assert_eq!(scope::new_commits(&mut reads, &walks, &old.tips), Some(1));
+        drop(reads);
+        assert_eq!(ran().len(), 3, "{:?}", ran());
+        // No repository there: the Remote's own words, with its directory.
+        std::fs::create_dir(home.join(format!("{leaf}-plain"))).unwrap();
+        let Some(link) = dialogue_over_sh(home, &format!("{leaf}-plain"), &log) else {
+            return;
+        };
+        let on_box = Site::Remote {
+            remote: "box".into(),
+            dir: "~/app".into(),
+        };
+        assert_eq!(
+            read_through(Some(link), on_box, scope::Scope::Current),
+            Err("Not a Git repository on box: ~/app".into())
+        );
+        let _ = std::fs::remove_dir(home.join(format!("{leaf}-plain")));
+    }
+
+    fn on_box(dir: &str) -> Site {
+        Site::Remote {
+            remote: "box".into(),
+            dir: dir.into(),
+        }
+    }
+
+    fn seed_remotes(ctx: &egui::Context) {
+        let remote = |name: &str, shell| crate::remote::Remote {
+            name: name.into(),
+            target: format!("me@{name}"),
+            shell,
+            base: String::new(),
+            dirs: Default::default(),
+        };
+        let settings = crate::config::Settings {
+            remotes: vec![
+                remote("box", crate::remote::RemoteShell::Posix),
+                remote("winbox", crate::remote::RemoteShell::Pwsh),
+            ],
+            ..Default::default()
+        };
+        crate::config::seed_live(ctx, &settings);
+    }
+
+    /// Follow and pin as pure state: a new Site cancels the read and drops
+    /// the old timeline at once; the same Site again changes nothing; a pin
+    /// holds the Site and is saved; an idle agent asks only for its Remote.
+    #[test]
+    fn history_follows_an_unpinned_site_and_a_pin_holds_it() {
+        let home = PathBuf::from(r"H:\src\app");
+        let local = Site::Local(home.clone());
+        let mut view = HistoryView::new(Some(home.clone()));
+        assert_eq!((view.site(), view.pinned()), (Some(&local), false));
+        let (next, _requests) = mpsc::sync_channel(1);
+        let (_pages_tx, pages) = mpsc::sync_channel(1);
+        let read = Arc::new(AtomicBool::new(false));
+        view.stream = Some(Stream {
+            next,
+            pages,
+            cancel: read.clone(),
+        });
+        let mut graph = Graph::default();
+        view.pages.push(vec![graph.push(commit("a", &[]))]);
+        view.count = 1;
+        view.scope = scope::Scope::All;
+        view.label = Some("All".into());
+        // The same Site: the read runs on.
+        view.follow(local.clone());
+        assert!(!read.load(Ordering::Relaxed) && view.stream.is_some());
+        view.follow(on_box("~/app"));
+        assert!(read.load(Ordering::Relaxed), "the read was cancelled");
+        assert_eq!(view.site(), Some(&on_box("~/app")));
+        assert!(view.stream.is_none() && view.pages.is_empty() && view.count == 0);
+        assert_eq!(view.label, None, "the Local label is not shown there");
+        assert_eq!(view.scope, scope::Scope::All, "the scope carries over");
+        // Another directory on the same Remote is another Site.
+        view.follow(on_box("~/other"));
+        assert_eq!(view.site(), Some(&on_box("~/other")));
+        // Pinned: focus moves nothing, and the manager is told to save.
+        view.pin();
+        assert!(matches!(view.acts.as_slice(), [HistoryAct::PinToggled]));
+        view.follow(local.clone());
+        assert_eq!(view.site(), Some(&on_box("~/other")));
+        view.acts.clear();
+        view.unpin();
+        assert!(matches!(view.acts.as_slice(), [HistoryAct::PinToggled]));
+        view.follow(local.clone());
+        assert_eq!(view.site(), Some(&local));
+        // A pin on a Remote that is gone stays there.
+        let gone = Site::Remote {
+            remote: "gone".into(),
+            dir: "~/app".into(),
+        };
+        view.restore_pin(Some(gone.clone()));
+        assert_eq!((view.site(), view.pinned()), (Some(&gone), true));
+        // An idle agent asks only the Remote it ran on.
+        view.restore_pin(Some(on_box("~/app")));
+        view.remote_settled("winbox");
+        assert!(!view.due);
+        view.remote_settled("BOX");
+        assert!(view.due);
+    }
+
+    /// On a Remote: one read per trigger (a Site change, becoming active,
+    /// an agent there going idle, Retry), nothing per frame; a failure
+    /// stands alone with Retry; a Windows Remote or a Remote with no
+    /// directory starts nothing. Under test the seam refuses the network,
+    /// so every read there fails as an unreachable Remote would.
+    #[test]
+    fn a_remote_history_reads_only_on_its_triggers_and_shows_failures_alone() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        git(dir, &["init", "-b", "main"]);
+        git(dir, &["config", "user.name", "History Test"]);
+        git(dir, &["config", "user.email", "history@example.test"]);
+        git(dir, &["commit", "--allow-empty", "-m", "c0"]);
+        git(dir, &["commit", "--allow-empty", "-m", "c1"]);
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 300.0));
+        let base = egui::Id::new("remote-history");
+        let mut view = HistoryView::new(Some(dir.to_path_buf()));
+        view.follow = watch::Follow::off();
+        let show = |view: &mut HistoryView, active: bool| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| view.show(ui, rect, active, base),
+            );
+        };
+        let settle = |view: &mut HistoryView| {
+            let deadline = std::time::Instant::now() + BACKGROUND_DEADLINE;
+            while !(view.end && view.check.is_none()) {
+                assert!(std::time::Instant::now() < deadline, "never settled");
+                show(view, true);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        show(&mut view, true);
+        settle(&mut view);
+        assert_eq!((view.count, view.error.as_deref()), (2, None));
+        view.follow(on_box("~/app"));
+        show(&mut view, true);
+        settle(&mut view);
+        assert!(!view.reading);
+        assert_eq!(view.error.as_deref(), Some(crate::remote_probe::UNDER_TEST));
+        assert_eq!(view.count, 0, "no Local rows under the Remote's error");
+        assert_ne!(
+            view.refresh_btn,
+            egui::Rect::NOTHING,
+            "the strip has Refresh"
+        );
+        // Frames start nothing.
+        let reads = view.generation;
+        for _ in 0..5 {
+            show(&mut view, true);
+        }
+        assert_eq!(view.generation, reads);
+        // Becoming active again reads.
+        show(&mut view, false);
+        show(&mut view, true);
+        assert_eq!(view.generation, reads + 1, "refocus reads the Remote");
+        settle(&mut view);
+        // Another Remote's agent going idle reads nothing; this one's does.
+        view.remote_settled("winbox");
+        show(&mut view, true);
+        assert_eq!(view.generation, reads + 1);
+        view.remote_settled("BOX");
+        show(&mut view, true);
+        assert_eq!(view.generation, reads + 2, "an idle agent there reads it");
+        settle(&mut view);
+        // A Windows Remote: one line, no stream, no Retry.
+        view.follow(Site::Remote {
+            remote: "winbox".into(),
+            dir: "~/app".into(),
+        });
+        show(&mut view, true);
+        assert!(view.stream.is_none() && view.stuck);
+        assert_eq!(view.error.as_deref(), Some(changes::WINDOWS_REMOTE));
+        // Refocus there starts nothing either.
+        let reads = view.generation;
+        show(&mut view, false);
+        show(&mut view, true);
+        assert_eq!(view.generation, reads);
+        // A Remote Session with no directory to name.
+        view.follow(on_box(""));
+        show(&mut view, true);
+        assert!(view.stream.is_none() && view.stuck);
+        assert!(
+            view.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("No directory on box")),
+            "{:?}",
+            view.error
+        );
+        // A read in flight shows as the strip's spinner, not its Refresh.
+        view.follow(on_box("~/app"));
+        let (next, _requests) = mpsc::sync_channel(1);
+        let (_pages_tx, pages) = mpsc::sync_channel(1);
+        view.stream = Some(Stream {
+            next,
+            pages,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        view.reading = true;
+        show(&mut view, true);
+        assert_eq!(view.refresh_btn, egui::Rect::NOTHING, "a spinner");
+        // Back to Local reads its timeline again.
+        view.follow(Site::Local(dir.to_path_buf()));
+        show(&mut view, true);
+        settle(&mut view);
+        assert_eq!((view.count, view.error.as_deref()), (2, None));
+        assert!(!view.stuck);
     }
 }

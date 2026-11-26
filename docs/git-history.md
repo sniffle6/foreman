@@ -235,6 +235,22 @@ Without a live watch (see below), the window becoming active stands in for
 the event: it re-checks the fingerprint the same way, so the pill or the
 silent re-read still happen, only on focus instead of at once.
 
+On a Remote (the strip names the Site; unpinned, History follows the last
+focused terminal as Git Changes does):
+
+- A refresh is one ssh: scope, fingerprint and `git log` all go over one
+  `git::Reads` link, and later pages come from that same log as you scroll.
+  So the ssh (and `git log` there) stays open until the log is read to its
+  end or the window re-reads or closes. A link that died meanwhile only
+  shows when the next page is asked for, as the Remote error with Retry.
+- A ref check (focus, or an agent on that Remote going idle) is one more
+  ssh; a commit click is one ssh of three reads. Nothing runs on hover.
+- Commit details read line-separated (`METADATA` in `details.rs`), not
+  NUL-separated: a Remote's text answers go through `$(...)`, which drops
+  NULs. The trailing `.` keeps the message's own end.
+- A Site change blanks the timeline (no other Site's rows under the strip)
+  and keeps the scope; a branch the new Site lacks falls back to Current.
+
 A re-read (pill, silent, Refresh, or a scope change) keeps the old rows
 and count painted until the new stream's first page lands, then swaps them
 in one frame and frees the old rows on a worker thread, so agents
@@ -290,12 +306,10 @@ Gotchas:
   windows fall back to the old behavior.
 - No watch on network paths (UNC, mapped network drives, `\\wsl$`): the
   windows keep the refresh-on-activate fallback.
-- **Refresh only shows when it's needed.** With a live watch both windows
-  are always current, so their Refresh button is hidden. It appears when
-  the watch is down (`Follow::down`: an open finished without a live watch,
-  including while a retry is in flight, so it doesn't flicker) or when the
-  read failed. What you lose with a live watch: History's Refresh also
-  cleared the selection; click a row or pick the scope again instead.
+- **Refresh is in the Site strip of both windows, always.** It used to show
+  only without a live watch; a Remote has none, and one strip should read
+  the same everywhere. Its tooltip still says when the watch is down
+  (`Follow::down`). History's Refresh clears the selection.
 - Our own reads don't wake it: they run with `GIT_OPTIONAL_LOCKS=0` and
   write nothing. `our_own_reads_never_wake_the_watch` pins that.
 - The watch thread runs while a view or card holds it, even when minimized,
@@ -377,7 +391,6 @@ edits appear without touching anything. A watch-triggered read never cancels
 one in flight (steady churn would starve it); it marks "again" and reads
 once more when the current one lands. Those reads show no spinner, and when
 the status bytes hash the same as last time, the shown tree is kept as is.
-The Refresh button shows only without a live watch or after a failed read.
 The previous list stays up while a re-read runs, and collapsed folders and
 the selection carry over.
 

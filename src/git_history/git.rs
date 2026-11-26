@@ -564,6 +564,9 @@ const ANSWER_CAP: usize = 64 * 1024;
 pub(super) struct Reads<'a> {
     cancel: &'a Arc<AtomicBool>,
     timeout: Duration,
+    /// The whole Remote link's limit; `None` for a link that ends in a
+    /// [`stream`](Self::stream), which lives as long as its reader.
+    link_timeout: Option<Duration>,
     at: At,
 }
 
@@ -592,18 +595,18 @@ impl Link {
         // A closed pipe: the shell there is gone. Its exit says why.
         sent.map_err(|_| self.fail())
     }
-    /// The next frame, or the link's failure.
-    fn answer(&mut self) -> Result<Option<String>, GitError> {
+    /// The next frame (at most `cap` bytes), or the link's failure.
+    fn answer(&mut self, cap: usize) -> Result<Option<String>, GitError> {
         let mut bytes = Vec::new();
         let read = (&mut self.stdout)
-            .take(ANSWER_CAP as u64 + 1)
+            .take(cap as u64 + 1)
             .read_until(0, &mut bytes);
         match read {
             Ok(_) if bytes.last() == Some(&0) => {
                 bytes.pop();
                 frame(&bytes)
             }
-            Ok(_) if bytes.len() > ANSWER_CAP => Err(GitError::TooLarge),
+            Ok(_) if bytes.len() > cap => Err(GitError::TooLarge),
             _ => Err(self.fail()),
         }
     }
@@ -623,6 +626,16 @@ const CLOSED: &str = "The link to the Remote is already closed";
 
 impl<'a> Reads<'a> {
     pub(super) fn new(site: &Site, cancel: &'a Arc<AtomicBool>, timeout: Duration) -> Self {
+        Self {
+            link_timeout: Some(timeout),
+            ..Self::streaming(site, cancel, timeout)
+        }
+    }
+    /// Reads that end in a [`stream`](Self::stream): `timeout` covers each
+    /// local read and nothing on a Remote, whose link lives as long as the
+    /// stream's reader does (the local stream has no timeout either). A
+    /// dead link still ends by itself (`KEEP_ALIVE`), and cancel ends it.
+    pub(super) fn streaming(site: &Site, cancel: &'a Arc<AtomicBool>, timeout: Duration) -> Self {
         let at = match site {
             Site::Local(_) => At::Local(site.clone()),
             Site::Remote { remote, dir } => At::Unstarted(remote_command(|remotes| {
@@ -633,6 +646,7 @@ impl<'a> Reads<'a> {
         Self {
             cancel,
             timeout,
+            link_timeout: None,
             at,
         }
     }
@@ -642,7 +656,20 @@ impl<'a> Reads<'a> {
         Self {
             cancel,
             timeout,
+            link_timeout: Some(timeout),
             at: At::Unstarted(Ok(piped(cmd))),
+        }
+    }
+    /// [`over`](Self::over), ending in a stream: no limit on the link.
+    #[cfg(test)]
+    pub(super) fn streaming_over(
+        cmd: Command,
+        cancel: &'a Arc<AtomicBool>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            link_timeout: None,
+            ..Self::over(cmd, cancel, timeout)
         }
     }
     fn link(&mut self) -> Result<&mut Link, GitError> {
@@ -653,7 +680,7 @@ impl<'a> Reads<'a> {
             let At::Unstarted(cmd) = std::mem::replace(&mut self.at, At::Closed) else {
                 unreachable!()
             };
-            let (stdin, stdout, exit) = start(cmd?, true, self.cancel, Some(self.timeout), true)?;
+            let (stdin, stdout, exit) = start(cmd?, true, self.cancel, self.link_timeout, true)?;
             self.at = At::Open(Link {
                 stdin,
                 stdout: BufReader::new(stdout),
@@ -670,8 +697,16 @@ impl<'a> Reads<'a> {
     /// is). An `Err` is never git's answer: the link, the shell there, a
     /// cancel or a timeout ended the read, and it says so.
     pub(super) fn ask(&mut self, args: &[&str]) -> Result<Option<String>, GitError> {
+        self.ask_up_to(args, ANSWER_CAP)
+    }
+    /// [`ask`](Self::ask), keeping at most `cap` bytes of the answer.
+    pub(super) fn ask_up_to(
+        &mut self,
+        args: &[&str],
+        cap: usize,
+    ) -> Result<Option<String>, GitError> {
         if let At::Local(site) = &self.at {
-            return match output(site, args, self.cancel, ANSWER_CAP, self.timeout) {
+            return match output(site, args, self.cancel, cap, self.timeout) {
                 Ok(out) => Ok(Some(String::from_utf8_lossy(&out).trim().to_owned())),
                 Err(GitError::Failed(_)) => Ok(None),
                 Err(e) => Err(e),
@@ -679,11 +714,47 @@ impl<'a> Reads<'a> {
         }
         let request = request(b'p', args)?;
         let link = self.link()?;
-        let answer = link.send(&request).and_then(|_| link.answer());
+        let answer = link.send(&request).and_then(|_| link.answer(cap));
         if answer.is_err() {
             self.at = At::Closed;
         }
         answer
+    }
+    /// A read as [`output`] gives it: locally exactly that, git's stderr
+    /// and all. On a Remote it is an [`ask`](Self::ask): trimmed text, and
+    /// a non-zero exit is `Failed` with no text (a probe's stderr is
+    /// dropped).
+    pub(super) fn read(&mut self, args: &[&str], cap: usize) -> Result<Vec<u8>, GitError> {
+        if let At::Local(site) = &self.at {
+            return output(site, args, self.cancel, cap, self.timeout);
+        }
+        match self.ask_up_to(args, cap)? {
+            Some(text) => Ok(text.into_bytes()),
+            None => Err(GitError::Failed(String::new())),
+        }
+    }
+    /// The last read, streamed: its stdout as it comes and its exit, as
+    /// [`spawn`] hands them over (with no timeout, as the History log runs
+    /// locally). Bound what you read; the caller owns the cap.
+    pub(super) fn stream(
+        mut self,
+        args: &[&str],
+    ) -> Result<(BufReader<ChildStdout>, Exit), GitError> {
+        if let At::Local(site) = &self.at {
+            let (stdout, exit) = spawn(site, args, self.cancel, None)?;
+            return Ok((BufReader::new(stdout), exit));
+        }
+        let request = request(b'x', args)?;
+        self.link()?.send(&request)?;
+        let At::Open(mut link) = std::mem::replace(&mut self.at, At::Closed) else {
+            return Err(GitError::Io(CLOSED.into()));
+        };
+        link.stdin = None;
+        let exit = link
+            .exit
+            .take()
+            .ok_or_else(|| GitError::Io(CLOSED.into()))?;
+        Ok((link.stdout, exit))
     }
     /// The last read: all of its stdout (at most `cap` bytes kept), failing
     /// with git's stderr, as [`output`].
