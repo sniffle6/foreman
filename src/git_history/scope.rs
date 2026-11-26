@@ -131,19 +131,23 @@ fn head_and_upstream(reads: &mut git::Reads) -> (Option<String>, Option<String>)
     (head, upstream)
 }
 
-/// `not_repo`: what to say when git says this is no repository and prints
-/// nothing to say it with. Otherwise git's own text, so no repository, no
-/// git there and a refused directory (`safe.directory`) read apart.
+/// A failed repository check shows git's own text, so no repository, no
+/// git there and a refused directory (`safe.directory`) read apart; `on`
+/// names a Remote's Site with it (`box, in ~/app`), as the strip does.
 pub(super) fn resolve(
     reads: &mut git::Reads,
     scope: Scope,
-    not_repo: &str,
+    on: Option<&str>,
 ) -> Result<Resolved, String> {
     reads
         .check(&["rev-parse", "--git-dir"])
-        .map_err(|e| match e {
-            git::GitError::Failed(s) if s.is_empty() => not_repo.to_string(),
-            e => e.to_string(),
+        .map_err(|e| match (e, on) {
+            (git::GitError::Failed(s), None) if s.is_empty() => "Not a Git repository".into(),
+            (git::GitError::Failed(s), Some(on)) if s.is_empty() => {
+                format!("Not a Git repository on {on}")
+            }
+            (git::GitError::Failed(s), Some(on)) => format!("On {on}: {s}"),
+            (e, _) => e.to_string(),
         })?;
     let scope = match scope {
         Scope::Branch(r) if !exists(reads, &r) => Scope::Current,
@@ -292,7 +296,7 @@ mod tests {
         ))
     }
     fn resolve_at(dir: &Path, scope: Scope) -> Result<Resolved, String> {
-        at(dir, |r| resolve(r, scope, "Not a Git repository"))
+        at(dir, |r| resolve(r, scope, None))
     }
     fn repo_with_root() -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();

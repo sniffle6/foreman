@@ -445,11 +445,18 @@ impl Stream {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let not_repo = not_a_repository(&site);
+            let on = place(&site);
             let idle = matches!(site, Site::Remote { .. }).then_some(REMOTE_IDLE);
             let mut open = || git::Reads::streaming(&site, &stop, scope::TIMEOUT);
             let result = stream_history(
-                &mut open, idle, scope, &not_repo, &requests, &tx, &stop, &ctx,
+                &mut open,
+                idle,
+                scope,
+                on.as_deref(),
+                &requests,
+                &tx,
+                &stop,
+                &ctx,
             );
             if let Err(error) = result {
                 let _ = tx.send(Page::failed(error, true));
@@ -464,11 +471,12 @@ impl Stream {
     }
 }
 
-/// What History says where git finds no repository and says nothing.
-fn not_a_repository(site: &Site) -> String {
+/// Where a Remote read ran, for its repository check's error: `box, in
+/// ~/app`. `None` locally, whose errors read as they always have.
+fn place(site: &Site) -> Option<String> {
     match site {
-        Site::Local(_) => "Not a Git repository".into(),
-        Site::Remote { remote, dir } => format!("Not a Git repository on {remote}: {dir}"),
+        Site::Local(_) => None,
+        Site::Remote { remote, dir } => Some(format!("{remote}, in {dir}")),
     }
 }
 
@@ -534,14 +542,14 @@ fn stream_history<'c>(
     open: &mut dyn FnMut() -> git::Reads<'c>,
     idle: Option<Duration>,
     scope: scope::Scope,
-    not_repo: &str,
+    on: Option<&str>,
     requests: &mpsc::Receiver<()>,
     tx: &mpsc::SyncSender<Page>,
     cancel: &Arc<AtomicBool>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
     let mut reads = open();
-    let resolved = scope::resolve(&mut reads, scope, not_repo)?;
+    let resolved = scope::resolve(&mut reads, scope, on)?;
     // Before `git log`: refs that move after this are caught by the next
     // watch event, never lost.
     let mut fingerprint = scope::read_fingerprint(&mut reads, &resolved.scope).ok();
@@ -582,10 +590,18 @@ fn stream_history<'c>(
             exit.end();
         }
     };
+    // The idle wait starts once a page has gone out: the first request is
+    // the one that opened the link.
+    let mut paged = false;
     let result = (|| {
         loop {
             let asked = match idle {
-                Some(wait) if log.is_some() => match requests.recv_timeout(wait) {
+                Some(wait) if log.is_some() && paged => match if wait.is_zero() {
+                    // Zero lets go at once, before looking (tests).
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                } else {
+                    requests.recv_timeout(wait)
+                } {
                     Ok(()) => true,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         release(&mut log);
@@ -652,17 +668,15 @@ fn stream_history<'c>(
                         verdict = Some(exit.finish());
                         tail.extend(graph.finish());
                     }
+                    // Locally at once, as it always was.
+                    Err(text) if idle.is_none() => return Err(text),
                     Err(text) => {
                         // The real reason first: a dead link or git's own text.
                         let (_, exit) = log.take().expect("open");
-                        let error = match exit.finish_within(Duration::from_secs(2)) {
+                        failed = Some(match exit.finish_within(Duration::from_secs(2)) {
                             Err(e) => e.to_string(),
                             Ok(()) => text,
-                        };
-                        if idle.is_none() {
-                            return Err(error);
-                        }
-                        failed = Some(error);
+                        });
                         break;
                     }
                 }
@@ -693,6 +707,7 @@ fn stream_history<'c>(
                 break;
             }
             ctx.request_repaint();
+            paged = true;
             if end {
                 break;
             }
@@ -1805,6 +1820,11 @@ impl HistoryView {
         });
         self.scroll_y = out.state.offset.y;
         if retry_late {
+            if self.end {
+                // The worker is gone (it stopped): nothing to read on from.
+                self.restart(ui.ctx(), self.scope.clone(), true);
+                return;
+            }
             self.error = None;
         }
         if last + 64 >= self.count {
@@ -3415,7 +3435,7 @@ mod tests {
     ) -> Result<Vec<(String, usize, usize, String)>, String> {
         let (next, requests) = mpsc::sync_channel(1);
         let (tx, pages) = mpsc::sync_channel(1);
-        let not_repo = not_a_repository(&site);
+        let on = place(&site);
         std::thread::spawn(move || {
             let stop = Arc::new(AtomicBool::new(false));
             let mut link = link;
@@ -3425,7 +3445,14 @@ mod tests {
             };
             let ctx = egui::Context::default();
             let result = stream_history(
-                &mut open, idle, scope, &not_repo, &requests, &tx, &stop, &ctx,
+                &mut open,
+                idle,
+                scope,
+                on.as_deref(),
+                &requests,
+                &tx,
+                &stop,
+                &ctx,
             );
             if let Err(error) = result {
                 let _ = tx.send(Page::failed(error, true));
@@ -3556,7 +3583,10 @@ mod tests {
             |_| {},
         )
         .unwrap_err();
-        assert!(error.contains("not a git repository"), "{error}");
+        assert!(
+            error.starts_with("On box, in ~/app: ") && error.contains("not a git repository"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir(home.join(&plain));
     }
 
@@ -3575,8 +3605,10 @@ mod tests {
         let logs = tempfile::tempdir().unwrap();
         let log = logs.path().join("git.log");
         let local = Site::Local(dir.to_path_buf());
-        let idle = Some(Duration::from_millis(100));
-        let gap = |_| std::thread::sleep(Duration::from_millis(300));
+        // Zero: every page after the first lets its link go before the
+        // next is asked for. No sleep to be long enough.
+        let idle = Some(Duration::ZERO);
+        let gap = |_| {};
         for scope in [scope::Scope::Current, scope::Scope::All] {
             let Some(link) = links(home, &leaf, &log) else {
                 return;
@@ -3599,7 +3631,6 @@ mod tests {
             return;
         };
         let moved = read_through(Some(link), local, scope::Scope::Current, idle, |_| {
-            std::thread::sleep(Duration::from_millis(300));
             git(dir, &["commit", "--allow-empty", "-q", "-m", "in the gap"]);
         });
         assert_eq!(moved, Err("moved".into()));
@@ -3985,7 +4016,8 @@ mod tests {
     }
 
     /// A link that dies in the middle of a log record says why (ssh's own
-    /// text), not that the record was incomplete; on both paths.
+    /// text), not that the record was incomplete. Locally the record's own
+    /// error comes at once, as it always has.
     #[test]
     fn a_link_dying_mid_record_says_why() {
         let repo = history(20);
@@ -4012,7 +4044,37 @@ mod tests {
                 idle,
                 |_| {},
             );
-            assert_eq!(read, Err("Connection to box closed.".into()), "{idle:?}");
+            let want = match idle {
+                Some(_) => "Connection to box closed.",
+                None => "Git returned an incomplete or oversized history record",
+            };
+            assert_eq!(read, Err(want.into()), "{idle:?}");
         }
+    }
+
+    /// Retry after the worker stopped with rows on screen restarts the
+    /// read: there is no worker left to read on.
+    #[test]
+    fn retry_after_the_worker_stopped_restarts() {
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let base = egui::Id::new("stopped");
+        let mut view = HistoryView::new(Some(PathBuf::from(r"H:\src\app")));
+        view.follow(on_box("~/app"));
+        let (_requests, pages) = fake_stream(&mut view);
+        let mut graph = Graph::default();
+        let rows = (0..5)
+            .map(|i| graph.push(commit(&format!("{i:040}"), &[])))
+            .collect();
+        pages.send(page(rows, None)).unwrap();
+        frame(&ctx, &mut view, rect, base, vec![]);
+        drop(pages);
+        frame(&ctx, &mut view, rect, base, vec![]);
+        assert!(view.end && view.error.is_some() && view.count == 5);
+        let generation = view.generation;
+        let retry = egui::pos2(40.0, 45.0 + strip::STRIP_H + ROW_H * 5.0);
+        click_at(&ctx, &mut view, rect, base, retry);
+        assert!(view.generation > generation, "Retry restarted the read");
     }
 }
