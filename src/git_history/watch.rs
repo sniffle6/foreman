@@ -791,6 +791,10 @@ impl Follow {
         }
         self.watch.as_deref().filter(|w| w.alive())
     }
+    /// A watch is open and running.
+    pub(super) fn alive(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.alive())
+    }
     /// Not watching: an open finished without a live watch, or the watch
     /// died (a retry may be in flight). Views show their manual Refresh then.
     pub(super) fn down(&self) -> bool {

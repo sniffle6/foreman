@@ -29,7 +29,7 @@ pub(super) struct Strip<'a> {
     pub pin_hint: &'a str,
     pub refresh: Option<Refresh<'a>>,
     /// Dim text after the label, dropped when there is no room.
-    pub note: Option<&'a str>,
+    pub note: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -62,14 +62,36 @@ pub(super) fn cut_left(name: &str, dir: &str, fits: impl Fn(&str) -> bool) -> St
         .map_or_else(|| format!("{name} · …"), |&k| cut(k))
 }
 
-/// Draw the strip across the top of `rect`; returns what was clicked and
-/// the label text as shown.
+/// The strip's laid-out text, rebuilt only when what it shows, the room it
+/// has or the font changes: a steady strip builds no strings and measures
+/// nothing.
+#[derive(Default)]
+pub(super) struct Cache {
+    key: Option<Key>,
+    label: Option<std::sync::Arc<egui::Galley>>,
+    note: Option<std::sync::Arc<egui::Galley>>,
+    /// The label as shown.
+    pub(super) shown: String,
+}
+
+struct Key {
+    name: String,
+    dir: String,
+    note: Option<&'static str>,
+    room: f32,
+    font: egui::FontId,
+    text: egui::Color32,
+    dim: egui::Color32,
+}
+
+/// Draw the strip across the top of `rect`; returns what was clicked.
 pub(super) fn show(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     strip: &Strip,
     scale: f32,
-) -> (Clicked, String) {
+    cache: &mut Cache,
+) -> Clicked {
     let th = crate::theme::live(ui.ctx());
     let row = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), ROW_H * scale));
     let mut ui = ui.new_child(
@@ -99,27 +121,56 @@ pub(super) fn show(
             toolbar::button(&mut ui, Glyph::Pin, side, true, on, strip.pin_hint).clicked();
     }
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let measure = |ui: &egui::Ui, text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), th.text)
-            .size()
-            .x
-    };
     let pad = PAD * scale;
-    // The note only when the whole label still fits beside it.
     let room = ui.available_width();
-    let whole = measure(&ui, &format!("{} · {}", strip.name, strip.dir)) + 2.0 * pad;
-    if let Some(note) = strip.note
-        && whole + measure(&ui, note) + 3.0 * pad <= room
-    {
+    let fresh = cache.key.as_ref().is_some_and(|k| {
+        k.name == strip.name
+            && k.dir == strip.dir
+            && k.note == strip.note
+            && k.room == room
+            && k.font == font
+            && k.text == th.text
+            && k.dim == th.dim
+    });
+    if !fresh {
+        let painter = ui.painter();
+        let layout = |t: String, color| painter.layout_no_wrap(t, font.clone(), color);
+        let width = |t: &str| layout(t.to_owned(), th.text).size().x + 2.0 * pad;
+        let whole = format!("{} · {}", strip.name, strip.dir);
+        let whole_w = width(&whole);
+        // The note only when the whole label still fits beside it.
+        let note = strip
+            .note
+            .map(|n| layout(n.to_owned(), th.dim))
+            .filter(|g| whole_w + g.size().x + pad <= room);
+        let label_room = room - note.as_ref().map_or(0.0, |g| g.size().x + pad);
+        let shown = if whole_w <= label_room {
+            whole
+        } else {
+            cut_left(strip.name, strip.dir, |t| width(t) <= label_room)
+        };
+        cache.label = Some(layout(shown.clone(), th.text));
+        cache.note = note;
+        cache.shown = shown;
+        cache.key = Some(Key {
+            name: strip.name.to_owned(),
+            dir: strip.dir.to_owned(),
+            note: strip.note,
+            room,
+            font,
+            text: th.text,
+            dim: th.dim,
+        });
+    }
+    if let Some(note) = &cache.note {
         ui.add_space(pad);
-        ui.label(egui::RichText::new(note).color(th.dim))
-            .on_hover_text(strip.tip);
+        let (r, response) =
+            ui.allocate_exact_size(egui::vec2(note.size().x, row.height()), egui::Sense::hover());
+        let at = egui::pos2(r.min.x, r.center().y - note.size().y / 2.0);
+        ui.painter().galley(at, note.clone(), th.dim);
+        response.on_hover_text(strip.tip);
     }
     let width = ui.available_width();
-    let text = cut_left(strip.name, strip.dir, |t| {
-        measure(&ui, t) + 2.0 * pad <= width
-    });
     let pill = egui::Rect::from_min_max(
         egui::pos2(row.min.x, row.min.y + 1.0),
         egui::pos2(row.min.x + width, row.max.y - 1.0),
@@ -135,10 +186,11 @@ pub(super) fn show(
         egui::Stroke::new(1.0, th.border_focus),
         egui::StrokeKind::Inside,
     );
-    let galley = painter.layout_no_wrap(text.clone(), font, th.text);
-    let at = egui::pos2(pill.min.x + pad, pill.center().y - galley.size().y / 2.0);
-    painter.galley(at, galley, th.text);
-    (clicked, text)
+    if let Some(label) = &cache.label {
+        let at = egui::pos2(pill.min.x + pad, pill.center().y - label.size().y / 2.0);
+        painter.galley(at, label.clone(), th.text);
+    }
+    clicked
 }
 
 #[cfg(test)]
@@ -160,5 +212,40 @@ mod tests {
         // Multi-byte text is cut on a character boundary.
         assert_eq!(cut_left("box", "~/é/ü/app", fits(10)), "box · …app");
         assert_eq!(cut_left("box", "", fits(1)), "box · …");
+    }
+
+    /// A steady strip lays nothing out again; a narrower one does.
+    #[test]
+    fn a_steady_strip_reuses_its_text() {
+        let ctx = egui::Context::default();
+        let mut cache = Cache::default();
+        let strip = Strip {
+            name: "Local",
+            dir: r"H:\claude code\foreman",
+            tip: "",
+            pin: Some(false),
+            pin_hint: "",
+            refresh: Some(Refresh::Ready("")),
+            note: None,
+        };
+        let mut draw = |width: f32, cache: &mut Cache| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 40.0));
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    show(ui, rect, &strip, 1.0, cache);
+                },
+            );
+            cache.label.clone().unwrap()
+        };
+        let first = draw(600.0, &mut cache);
+        assert!(std::sync::Arc::ptr_eq(&first, &draw(600.0, &mut cache)));
+        assert_eq!(cache.shown, r"Local · H:\claude code\foreman");
+        let narrow = draw(120.0, &mut cache);
+        assert!(!std::sync::Arc::ptr_eq(&first, &narrow));
+        assert!(cache.shown.starts_with("Local · …"), "{}", cache.shown);
     }
 }

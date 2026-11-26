@@ -4200,7 +4200,8 @@ impl WindowManager {
                 crate::git_history::HistoryAct::OpenDiff(target) => {
                     self.open_git_diff_window(target)
                 }
-                crate::git_history::HistoryAct::FollowAgain => {
+                crate::git_history::HistoryAct::PinToggled => {
+                    self.mark_workspace_dirty();
                     let site = self.git_site.clone();
                     for view in self.changes_views() {
                         if let Some(site) = site.clone().or_else(|| view.local()) {
@@ -10931,7 +10932,10 @@ fn auto_agent_title(
 
 /// A terminal's Site: on a Remote, the directory its connection used or
 /// else the Project's mapping there; on this PC, the Project directory.
-/// `None` when there is no directory to name.
+/// A Remote with no directory to name (gone, or a Project with none) is
+/// still that Remote, with an empty directory: the window then says why,
+/// instead of keeping a Site that is not the focused terminal's. `None` only
+/// for a local terminal in a Project with no directory.
 fn terminal_site(
     remote: Option<&str>,
     dir: Option<&str>,
@@ -10943,11 +10947,13 @@ fn terminal_site(
     };
     let dir = match dir {
         Some(dir) => dir.to_owned(),
-        None => {
-            let r = crate::remote::find(remotes, name).ok()?;
-            let project = project.map(|p| p.display().to_string());
-            crate::remote::launch_dir(r, None, project.as_deref()).ok()?
-        }
+        None => crate::remote::find(remotes, name)
+            .ok()
+            .and_then(|r| {
+                let project = project.map(|p| p.display().to_string());
+                crate::remote::launch_dir(r, None, project.as_deref()).ok()
+            })
+            .unwrap_or_default(),
     };
     Some(crate::git_history::Site::Remote {
         remote: name.to_owned(),
@@ -17410,9 +17416,17 @@ mod tests {
             terminal_site(Some("desk"), None, Some(app), &remotes),
             Some(on_desk("~/src/app"))
         );
-        // Nothing to name: no Site, so the window stays where it is.
-        assert_eq!(terminal_site(Some("gone"), None, Some(app), &remotes), None);
-        assert_eq!(terminal_site(Some("desk"), None, None, &remotes), None);
+        // Nothing to name: still that Remote, with no directory, so the
+        // window says so instead of keeping another Site.
+        let gone = crate::git_history::Site::Remote {
+            remote: "gone".into(),
+            dir: String::new(),
+        };
+        assert_eq!(terminal_site(Some("gone"), None, Some(app), &remotes), Some(gone));
+        assert_eq!(
+            terminal_site(Some("desk"), None, None, &remotes),
+            Some(on_desk(""))
+        );
     }
 
     /// Focus moves an unpinned window's Site, not a pinned one; focus on a
@@ -17444,18 +17458,20 @@ mod tests {
         child.focus(local_tid);
         child.follow_terminal_site(&ctx);
         assert_eq!(changes_site(child), Some(local.clone()));
-        // Pinned on Local: the Remote's focus moves nothing.
-        child
-            .changes_views()
-            .next()
-            .unwrap()
-            .restore_pin(Some(local.clone()));
+        // Pinned on Local: the Remote's focus moves nothing. The pin is
+        // saved straight away.
+        child.take_workspace_dirty();
+        child.changes_views().next().unwrap().pin();
+        child.drain_history_acts();
+        assert!(child.take_workspace_dirty(), "pinning saves the workspace");
         child.focus(remote_tid);
         child.follow_terminal_site(&ctx);
         assert_eq!(changes_site(child), Some(local.clone()));
         // Unpinned: it takes the last focused terminal's Site at once.
+        child.take_workspace_dirty();
         child.changes_views().next().unwrap().unpin();
         child.drain_history_acts();
+        assert!(child.take_workspace_dirty(), "unpinning saves the workspace");
         assert_eq!(changes_site(child), Some(on_desk("/tmp")));
         // A new window opens on it too.
         child.close(changes);

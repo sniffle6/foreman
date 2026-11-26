@@ -612,8 +612,9 @@ fn pill_text(n: usize) -> String {
 /// windows; drained by `WindowManager::drain_history_acts` after the draw pass.
 pub enum HistoryAct {
     OpenDiff(DiffTarget),
-    /// Git Changes was unpinned: give it the last focused terminal's Site.
-    FollowAgain,
+    /// Git Changes was pinned or unpinned: save the workspace, and give an
+    /// unpinned window the last focused terminal's Site.
+    PinToggled,
 }
 
 pub struct HistoryView {
@@ -655,6 +656,7 @@ pub struct HistoryView {
     filter: String,
     /// The shared repository watch; carried across restarts.
     follow: watch::Follow,
+    strip_cache: strip::Cache,
     /// Last frame's `active`; a rising edge re-checks refs when there is no
     /// live watch to say they moved.
     was_active: bool,
@@ -728,6 +730,7 @@ impl HistoryView {
             popup_open: false,
             filter: String::new(),
             follow: watch::Follow::default(),
+            strip_cache: strip::Cache::default(),
             was_active: false,
             refs_seen: None,
             fingerprint: None,
@@ -1002,11 +1005,14 @@ impl HistoryView {
         let dir = self
             .cwd
             .as_ref()
-            .map_or_else(|| "no directory".to_owned(), |d| d.display().to_string());
+            .map_or(std::borrow::Cow::Borrowed("no directory"), |d| {
+                d.to_string_lossy()
+            });
         let bar = strip::Strip {
             name: "Local",
             dir: &dir,
-            tip: "Git History reads this PC's checkout only. History on a Remote is not built yet;                   Git Changes can follow a Remote.",
+            tip: "Git History reads this PC's checkout only. History on a Remote is not built yet; \
+                  Git Changes can follow a Remote.",
             pin: None,
             pin_hint: "",
             refresh: None,
@@ -1014,7 +1020,7 @@ impl HistoryView {
         };
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         zoom.apply(&mut ui);
-        strip::show(&mut ui, rect, &bar, zoom.factor());
+        strip::show(&mut ui, rect, &bar, zoom.factor(), &mut self.strip_cache);
     }
     pub fn show(&mut self, ui: &mut egui::Ui, rect: egui::Rect, active: bool, base: egui::Id) {
         let refocused = active && !self.was_active;
