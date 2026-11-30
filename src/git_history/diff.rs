@@ -280,38 +280,37 @@ impl Builder {
             Last::None => None,
         };
     }
+    /// Turn the pending run of removed and added lines into one block: one
+    /// kind for every row in it, so it reads as "this changed" at a glance.
+    /// `align` only decides which two lines a changed middle is marked
+    /// between; a line with no match gets the band and no middle.
     fn flush(&mut self) {
         if self.removed.is_empty() && self.added.is_empty() {
             return;
         }
-        let kind = match (self.removed.is_empty(), self.added.is_empty()) {
+        let mut removed = std::mem::take(&mut self.removed);
+        let mut added = std::mem::take(&mut self.added);
+        for (i, j) in align(&removed, &added) {
+            trim(&mut removed[i], &mut added[j]);
+        }
+        let kind = match (removed.is_empty(), added.is_empty()) {
             (false, false) => Kind::Modified,
             (false, true) => Kind::Removed,
             _ => Kind::Added,
         };
-        let start = self.doc.rows.len();
-        let n = self.removed.len().max(self.added.len());
         // Line numbers start at 1 (parse rejects any other hunk), so the
         // lines consumed so far are also the 0-based end of each span.
         let (old_end, new_end) = (self.old_no as usize, self.new_no as usize);
-        let old_span = old_end.saturating_sub(self.removed.len())..old_end;
-        let new_span = new_end.saturating_sub(self.added.len())..new_end;
-        let mut old = std::mem::take(&mut self.removed).into_iter();
-        let mut new = std::mem::take(&mut self.added).into_iter();
+        let old_span = old_end.saturating_sub(removed.len())..old_end;
+        let new_span = new_end.saturating_sub(added.len())..new_end;
+        let start = self.doc.rows.len();
+        let n = removed.len().max(added.len());
+        let (mut old, mut new) = (removed.into_iter(), added.into_iter());
         for _ in 0..n {
-            let (mut o, mut a) = (old.next(), new.next());
-            let kind = match (&o, &a) {
-                (Some(_), Some(_)) => Kind::Modified,
-                (Some(_), None) => Kind::Removed,
-                _ => Kind::Added,
-            };
-            if let (Some(o), Some(a)) = (&mut o, &mut a) {
-                trim(o, a);
-            }
             self.doc.rows.push(Row {
                 kind,
-                old: o,
-                new: a,
+                old: old.next(),
+                new: new.next(),
             });
         }
         self.doc.blocks.push(Block {
@@ -321,6 +320,118 @@ impl Builder {
             new: new_span,
         });
     }
+}
+
+/// Two lines pair when at least this alike (0 = nothing shared, 1 = equal).
+const ALIKE: f32 = 0.5;
+/// Past these a run is paired first-to-first instead: the table below is
+/// old × new lines, and every entry reads both lines.
+const ALIGN_MAX_PAIRS: usize = 10_000;
+const ALIGN_MAX_BYTES: usize = 256 * 1024;
+
+/// A line as `alike` compares it: indentation dropped, plus its words hashed
+/// and sorted so two lines' shared words are one merge.
+struct Key<'a> {
+    text: &'a str,
+    words: Vec<u64>,
+}
+impl<'a> Key<'a> {
+    fn new(cell: &'a Cell) -> Self {
+        use std::hash::{Hash, Hasher};
+        let text = cell.text.trim();
+        let mut words: Vec<u64> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                w.hash(&mut h);
+                h.finish()
+            })
+            .collect();
+        words.sort_unstable();
+        Key { text, words }
+    }
+}
+
+/// How alike two lines are: the better of "same start and end" (one edit in
+/// the middle) and "same words" (several small edits).
+fn alike(a: &Key, b: &Key) -> f32 {
+    if a.text == b.text {
+        return 1.0;
+    }
+    let (x, y) = (a.text.as_bytes(), b.text.as_bytes());
+    let prefix = x.iter().zip(y).take_while(|(p, q)| p == q).count();
+    let suffix = x[prefix..]
+        .iter()
+        .rev()
+        .zip(y[prefix..].iter().rev())
+        .take_while(|(p, q)| p == q)
+        .count();
+    let edges = (prefix + suffix) as f32 / x.len().max(y.len()) as f32;
+    let (mut i, mut j, mut shared) = (0, 0, 0);
+    while i < a.words.len() && j < b.words.len() {
+        match a.words[i].cmp(&b.words[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => (i, j, shared) = (i + 1, j + 1, shared + 1),
+        }
+    }
+    let total = a.words.len() + b.words.len();
+    let words = if total == 0 {
+        0.0
+    } else {
+        2.0 * shared as f32 / total as f32
+    };
+    edges.max(words)
+}
+
+/// Which removed line pairs with which added line: index pairs, both rising.
+/// Picks the in-order matching with the most total likeness, so a line finds
+/// its own edited copy even when lines were inserted or dropped around it.
+fn align(old: &[Cell], new: &[Cell]) -> Vec<(usize, usize)> {
+    let (n, m) = (old.len(), new.len());
+    if n == 0 || m == 0 {
+        return Vec::new();
+    }
+    let old_keys: Vec<Key> = old.iter().map(Key::new).collect();
+    let new_keys: Vec<Key> = new.iter().map(Key::new).collect();
+    let bytes: usize = old.iter().chain(new).map(|c| c.text.len()).sum();
+    if n * m > ALIGN_MAX_PAIRS || bytes > ALIGN_MAX_BYTES {
+        return (0..n.min(m))
+            .filter(|&k| alike(&old_keys[k], &new_keys[k]) >= ALIKE)
+            .map(|k| (k, k))
+            .collect();
+    }
+    // score[i][j]: likeness of old i and new j, 0 when they may not pair.
+    // best[i][j]: most total likeness pairing the first i old and j new lines.
+    let w = m + 1;
+    let mut score = vec![0.0f32; n * m];
+    let mut best = vec![0.0f32; (n + 1) * w];
+    for i in 0..n {
+        for j in 0..m {
+            let s = alike(&old_keys[i], &new_keys[j]);
+            let s = if s >= ALIKE { s } else { 0.0 };
+            score[i * m + j] = s;
+            let skip = best[i * w + j + 1].max(best[(i + 1) * w + j]);
+            let pair = if s > 0.0 { best[i * w + j] + s } else { 0.0 };
+            best[(i + 1) * w + j + 1] = skip.max(pair);
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (n, m);
+    while i > 0 && j > 0 {
+        let s = score[(i - 1) * m + j - 1];
+        if s > 0.0 && best[i * w + j] == best[(i - 1) * w + j - 1] + s {
+            pairs.push((i - 1, j - 1));
+            (i, j) = (i - 1, j - 1);
+        } else if best[i * w + j] == best[(i - 1) * w + j] {
+            i -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    pairs.reverse();
+    pairs
 }
 
 /// Lossy-decode, strip one trailing `\r`, expand tabs to 4-column stops.
@@ -386,11 +497,11 @@ mod tests {
         let d = doc(&format!(
             "{HEAD}@@ -1,6 +1,9 @@\n a\n-b\n-c\n-d\n+B\n+C\n+D\n+E\n+F\n+G\n e\n f\n"
         ));
-        // 3 removed then 6 added: 6 rows, 3 Modified + 3 Added.
+        // 3 removed then 6 added: 6 rows, every one Modified like its block.
         assert_eq!(
             kinds(&d),
             [
-                Same, Modified, Modified, Modified, Added, Added, Added, Same, Same
+                Same, Modified, Modified, Modified, Modified, Modified, Modified, Same, Same
             ]
         );
         assert_eq!(
@@ -410,7 +521,7 @@ mod tests {
         assert_eq!(d.max_line, 9);
 
         let d = doc(&format!("{HEAD}@@ -1,4 +1,2 @@\n-a\n-b\n-c\n+A\n x\n"));
-        assert_eq!(kinds(&d), [Modified, Removed, Removed, Same]);
+        assert_eq!(kinds(&d), [Modified, Modified, Modified, Same]);
         assert!(d.rows[1].new.is_none());
     }
 
@@ -444,6 +555,66 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn hot(c: &Option<Cell>) -> Option<&str> {
+        let c = c.as_ref().unwrap();
+        c.hot.clone().map(|h| &c.text[h])
+    }
+
+    #[test]
+    fn a_changed_middle_is_marked_against_the_edited_copy_not_the_neighbour() {
+        use Kind::*;
+        // One removed line, three added: the first two added are new comments.
+        let d = doc(&format!(
+            "{HEAD}@@ -1,3 +1,5 @@\n keep\n-fn old_num(&self) -> f32 {{\n+// Both number columns flank the gutter\n+// numbers straight into the ribbon\n+fn old_text(&self) -> f32 {{\n end\n"
+        ));
+        // Still one block, one kind: the match only moves the marks.
+        assert_eq!(kinds(&d), [Same, Modified, Modified, Modified, Same]);
+        assert_eq!(
+            d.blocks,
+            [Block {
+                rows: 1..4,
+                kind: Modified,
+                old: 1..2,
+                new: 1..4,
+            }]
+        );
+        assert_eq!(hot(&d.rows[1].old), Some("num"));
+        assert_eq!(hot(&d.rows[1].new), None);
+        assert_eq!(hot(&d.rows[2].new), None);
+        assert_eq!(hot(&d.rows[3].new), Some("text"));
+
+        // A line inserted in the middle does not shift the matches after it.
+        let d = doc(&format!(
+            "{HEAD}@@ -1,3 +1,4 @@\n-alpha(1);\n-beta(2);\n-gamma(3);\n+alpha(10);\n+something else entirely\n+beta(20);\n+gamma(30);\n"
+        ));
+        assert_eq!(d.blocks.len(), 1);
+        assert_eq!(hot(&d.rows[1].new), None);
+        assert_eq!(hot(&d.rows[2].new), Some("0"));
+        assert_eq!(hot(&d.rows[3].new), Some("0"));
+
+        // Unrelated lines share a row but claim no changed middle.
+        let d = doc(&format!("{HEAD}@@ -1 +1 @@\n-apple\n+zebra\n"));
+        assert_eq!(kinds(&d), [Modified]);
+        assert_eq!((hot(&d.rows[0].old), hot(&d.rows[0].new)), (None, None));
+    }
+
+    #[test]
+    fn a_run_too_large_to_align_pairs_first_to_first() {
+        let mut s = format!("{HEAD}@@ -1,101 +1,101 @@\n");
+        for i in 0..101 {
+            s += &format!("-item {i} was here\n");
+        }
+        for i in 0..101 {
+            s += &format!("+item {i} is here\n");
+        }
+        let d = doc(&s);
+        assert_eq!(d.blocks.len(), 1);
+        assert_eq!(d.blocks[0].rows, 0..101);
+        assert!(d.rows.iter().all(|r| r.kind == Kind::Modified));
+        // "was" and "is" share their last letter.
+        assert_eq!(hot(&d.rows[7].old), Some("wa"));
     }
 
     #[test]

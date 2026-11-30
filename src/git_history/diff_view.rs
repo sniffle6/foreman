@@ -413,8 +413,6 @@ impl Drop for DiffView {
     }
 }
 
-/// Next/previous block. While `current` is valid it steps from there;
-/// otherwise the first block past (or last block before) the anchor row.
 fn step_block(
     blocks: &[Block],
     current: Option<usize>,
@@ -1374,7 +1372,8 @@ mod tests {
             [
                 (Same, Some("one"), Some("one")),
                 (Modified, Some("two"), Some("TWO")),
-                (Added, None, Some("three"))
+                // A row takes its block's kind, also where one side is empty.
+                (Modified, None, Some("three"))
             ]
         );
         let moved = worktree(Stage::Local, 'R', Some("old.txt"), "new.txt");
