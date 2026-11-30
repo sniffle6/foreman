@@ -48,16 +48,41 @@ pub(super) struct Cell {
     pub(super) chars: usize,
     pub(super) no_eol: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Side {
+    Old,
+    New,
+}
 #[derive(Debug, PartialEq)]
 pub(super) struct Row {
     pub(super) kind: Kind,
     pub(super) old: Option<Cell>,
     pub(super) new: Option<Cell>,
 }
+impl Row {
+    pub(super) fn cell(&self, side: Side) -> Option<&Cell> {
+        match side {
+            Side::Old => self.old.as_ref(),
+            Side::New => self.new.as_ref(),
+        }
+    }
+}
 #[derive(Debug, PartialEq)]
 pub(super) struct Block {
     pub(super) rows: Range<usize>,
     pub(super) kind: Kind,
+    /// The block's own lines on each side, 0-based, filler rows not counted.
+    /// Empty on the side a pure add or remove leaves alone.
+    pub(super) old: Range<usize>,
+    pub(super) new: Range<usize>,
+}
+impl Block {
+    pub(super) fn span(&self, side: Side) -> &Range<usize> {
+        match side {
+            Side::Old => &self.old,
+            Side::New => &self.new,
+        }
+    }
 }
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Doc {
@@ -65,6 +90,49 @@ pub(super) struct Doc {
     pub(super) blocks: Vec<Block>,
     pub(super) max_cols: usize,
     pub(super) max_line: u32,
+    pub(super) old_lines: usize,
+    pub(super) new_lines: usize,
+}
+impl Doc {
+    pub(super) fn lines(&self, side: Side) -> usize {
+        match side {
+            Side::Old => self.old_lines,
+            Side::New => self.new_lines,
+        }
+    }
+    /// The line position on `side` that is level with aligned row position
+    /// `at`. Outside blocks a side moves one line per row; inside one its
+    /// span is spread over the block's rows, so the shorter side moves slower
+    /// and a side with no lines in the block stands still.
+    pub(super) fn dense(&self, side: Side, at: f64) -> f64 {
+        let at = at.clamp(0.0, self.rows.len() as f64);
+        let row = at as usize;
+        let k = self.blocks.partition_point(|b| b.rows.end <= row);
+        let Some(b) = self.blocks.get(k) else {
+            let (rows, lines) = self
+                .blocks
+                .last()
+                .map_or((0, 0), |b| (b.rows.end, b.span(side).end));
+            return lines as f64 + (at - rows as f64);
+        };
+        let span = b.span(side);
+        if row < b.rows.start {
+            return span.start as f64 - (b.rows.start as f64 - at);
+        }
+        span.start as f64 + (at - b.rows.start as f64) * span.len() as f64 / b.rows.len() as f64
+    }
+    /// The aligned row that holds line `line` (0-based) of `side`.
+    pub(super) fn row_of(&self, side: Side, line: usize) -> usize {
+        let k = self.blocks.partition_point(|b| b.span(side).end <= line);
+        match self.blocks.get(k) {
+            Some(b) if line >= b.span(side).start => b.rows.start + (line - b.span(side).start),
+            Some(b) => b.rows.start - (b.span(side).start - line),
+            None => self
+                .blocks
+                .last()
+                .map_or(line, |b| b.rows.end + (line - b.span(side).end)),
+        }
+    }
 }
 #[derive(Debug, PartialEq)]
 pub(super) enum Diff {
@@ -115,6 +183,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Diff, String> {
         return Ok(Diff::Notice(Notice::TooLarge));
     }
     b.doc.max_line = b.old_no.max(b.new_no);
+    b.doc.old_lines = b.old_no as usize;
+    b.doc.new_lines = b.new_no as usize;
     Ok(Diff::Doc(b.doc))
 }
 
@@ -221,6 +291,11 @@ impl Builder {
         };
         let start = self.doc.rows.len();
         let n = self.removed.len().max(self.added.len());
+        // Line numbers start at 1 (parse rejects any other hunk), so the
+        // lines consumed so far are also the 0-based end of each span.
+        let (old_end, new_end) = (self.old_no as usize, self.new_no as usize);
+        let old_span = old_end.saturating_sub(self.removed.len())..old_end;
+        let new_span = new_end.saturating_sub(self.added.len())..new_end;
         let mut old = std::mem::take(&mut self.removed).into_iter();
         let mut new = std::mem::take(&mut self.added).into_iter();
         for _ in 0..n {
@@ -242,6 +317,8 @@ impl Builder {
         self.doc.blocks.push(Block {
             rows: start..self.doc.rows.len(),
             kind,
+            old: old_span,
+            new: new_span,
         });
     }
 }
@@ -320,9 +397,12 @@ mod tests {
             d.blocks,
             [Block {
                 rows: 1..7,
-                kind: Modified
+                kind: Modified,
+                old: 1..4,
+                new: 1..7,
             }]
         );
+        assert_eq!((d.old_lines, d.new_lines), (6, 9));
         assert!(d.rows[4].old.is_none());
         assert_eq!(d.rows[4].new.as_ref().unwrap().line, 5);
         assert_eq!(d.rows[7].old.as_ref().unwrap().line, 5);
@@ -346,18 +426,83 @@ mod tests {
             [
                 Block {
                     rows: 0..1,
-                    kind: Added
+                    kind: Added,
+                    old: 0..0,
+                    new: 0..1,
                 },
                 Block {
                     rows: 2..3,
-                    kind: Removed
+                    kind: Removed,
+                    old: 1..2,
+                    new: 2..2,
                 },
                 Block {
                     rows: 4..5,
-                    kind: Modified
+                    kind: Modified,
+                    old: 3..4,
+                    new: 3..4,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn dense_position_slows_the_shorter_side_and_stops_the_absent_one() {
+        use Side::*;
+        // Rows: a | 3 removed beside 6 added | e | f.
+        let d = doc(&format!(
+            "{HEAD}@@ -1,6 +1,9 @@\n a\n-b\n-c\n-d\n+B\n+C\n+D\n+E\n+F\n+G\n e\n f\n"
+        ));
+        assert_eq!(d.dense(Old, 0.5), 0.5);
+        assert_eq!(d.dense(Old, 1.0), 1.0);
+        assert_eq!(d.dense(Old, 4.0), 2.5); // half-way through the block
+        assert_eq!(d.dense(New, 4.0), 4.0);
+        assert_eq!(d.dense(Old, 7.0), 4.0);
+        assert_eq!(d.dense(Old, 8.0), 5.0);
+        assert_eq!(d.dense(Old, 9.0), 6.0);
+        assert_eq!(d.dense(New, 99.0), 9.0);
+        // Rows: +new | a | -gone | b | -x +y.
+        let d = doc(&format!(
+            "{HEAD}@@ -1,4 +1,4 @@\n+new\n a\n-gone\n b\n-x\n+y\n"
+        ));
+        assert_eq!(d.dense(Old, 0.5), 0.0);
+        assert_eq!(d.dense(Old, 1.0), 0.0);
+        assert_eq!(d.dense(Old, 2.0), 1.0);
+        assert_eq!(d.dense(New, 2.5), 2.0);
+        assert_eq!(d.dense(New, 3.0), 2.0);
+        assert_eq!(d.dense(New, 4.0), 3.0);
+        assert_eq!(Doc::default().dense(Old, 3.0), 0.0);
+    }
+
+    #[test]
+    fn every_line_maps_back_to_its_row_and_dense_never_runs_backwards() {
+        for body in [
+            "@@ -1,6 +1,9 @@\n a\n-b\n-c\n-d\n+B\n+C\n+D\n+E\n+F\n+G\n e\n f\n",
+            "@@ -1,4 +1,4 @@\n+new\n a\n-gone\n b\n-x\n+y\n",
+            "@@ -1,4 +1,2 @@\n-a\n-b\n-c\n+A\n x\n",
+            "@@ -1,3 +1,3 @@\n a\n b\n c\n",
+            "@@ -0,0 +1,2 @@\n+one\n+two\n",
+            "@@ -1,2 +0,0 @@\n-one\n-two\n",
+        ] {
+            let d = doc(&format!("{HEAD}{body}"));
+            for side in [Side::Old, Side::New] {
+                let mut seen = 0;
+                for (i, row) in d.rows.iter().enumerate() {
+                    if let Some(cell) = row.cell(side) {
+                        assert_eq!(d.row_of(side, cell.line as usize - 1), i, "{body}");
+                        seen += 1;
+                    }
+                }
+                assert_eq!(seen, d.lines(side), "{body}");
+                let mut last = 0.0;
+                for step in 0..=d.rows.len() * 4 {
+                    let at = d.dense(side, step as f64 / 4.0);
+                    assert!(at >= last, "{body} {side:?} {step}");
+                    last = at;
+                }
+                assert_eq!(last, d.lines(side) as f64, "{body}");
+            }
+        }
     }
 
     #[test]

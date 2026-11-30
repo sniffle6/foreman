@@ -1,6 +1,6 @@
 //! The Diff window: a reusable per-Project side-by-side view of one file's
 //! change at one commit, loaded on a cancellable worker.
-use super::diff::{self, Block, Diff, Doc, Kind, Notice, Row};
+use super::diff::{self, Block, Diff, Doc, Kind, Notice, Row, Side};
 use super::file_tree::display_path;
 use super::git;
 use eframe::egui;
@@ -399,8 +399,9 @@ pub struct DiffView {
     /// both retargets and window resizes.
     split: f32,
     scale: f32,
+    /// Lines painted last frame on the old and the new side.
     #[cfg(test)]
-    drawn: Range<usize>,
+    drawn: [Range<usize>; 2],
     /// Screen x of the old/new divider last frame.
     #[cfg(test)]
     divider_x: f32,
@@ -474,7 +475,7 @@ impl DiffView {
             split: 0.5,
             scale: 1.0,
             #[cfg(test)]
-            drawn: 0..0,
+            drawn: [0..0, 0..0],
             #[cfg(test)]
             divider_x: 0.0,
         }
@@ -624,7 +625,7 @@ impl DiffView {
         #[cfg(test)]
         let drawn = &mut self.drawn;
         #[cfg(not(test))]
-        let drawn = &mut (0..0);
+        let drawn = &mut [0..0, 0..0];
         let _divider_x = body(
             &mut ui,
             doc,
@@ -755,7 +756,7 @@ fn body(
     rescale: Option<f32>,
     base: egui::Id,
     th: &crate::theme::Theme,
-    drawn: &mut Range<usize>,
+    drawn: &mut [Range<usize>; 2],
 ) -> f32 {
     let row_h = ROW_H * s;
     let font = egui::FontId::monospace(13.0 * s);
@@ -929,22 +930,94 @@ fn body(
         scroll = scroll.vertical_scroll_offset(y.max(0.0));
     }
     let hx = nav.hx;
-    let out = scroll.show_rows(&mut rows_ui, row_h, doc.rows.len(), |ui, range| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        *drawn = range.clone();
-        for i in range {
-            let Some(row) = doc.rows.get(i) else { break };
-            let (r, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), row_h),
-                egui::Sense::hover(),
-            );
-            let block = doc.blocks.partition_point(|b| b.rows.end <= i);
-            let block = doc
-                .blocks
-                .get(block)
-                .filter(|b| b.rows.contains(&i))
-                .map(|b| b.kind);
-            paint_row(ui.painter(), r, row, block, &cols, hx, &font, th);
+    // The offset scrolls aligned rows, so the extent, the strip and every
+    // jump keep their meaning. Each side paints its own lines with no filler:
+    // the two are level only at the line a third down, where a jump lands.
+    let rows_h = doc.rows.len() as f32 * row_h;
+    let out = scroll.show_viewport(&mut rows_ui, |ui, viewport| {
+        ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), rows_h),
+            egui::Sense::hover(),
+        );
+        let p = ui.painter();
+        // The ScrollArea clamps its offset only at the end of the frame.
+        let y = viewport.top().clamp(0.0, (rows_h - view_h).max(0.0));
+        let (row, view, level) = (row_h as f64, view_h as f64, view_h as f64 / 3.0);
+        let at = (y as f64 + level) / row;
+        let ppp = ui.ctx().pixels_per_point() as f64;
+        // Each side's own scroll offset, stopped at its file's start and end.
+        let offs = [Side::Old, Side::New].map(|side| {
+            let max = (doc.lines(side) as f64 * row - view).max(0.0);
+            let off = (doc.dense(side, at) * row - level).clamp(0.0, max);
+            (off * ppp).round() / ppp
+        });
+        let y_of = |i: usize, line: usize| main.top() + (line as f64 * row - offs[i]) as f32;
+        for (i, side) in [Side::Old, Side::New].into_iter().enumerate() {
+            let first = (offs[i] / row) as usize;
+            let last = (((offs[i] + view) / row).ceil() as usize).min(doc.lines(side));
+            drawn[i] = first..last.max(first);
+            for line in first..last {
+                let Some(row) = doc.rows.get(doc.row_of(side, line)) else {
+                    break;
+                };
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(main.left(), y_of(i, line)),
+                    egui::vec2(main.width(), row_h),
+                );
+                paint_line(p, r, row, side, &cols, hx, &font, th);
+            }
+        }
+        // One ribbon per block in view joins its old lines to its new lines.
+        let (lo, hi) = (
+            doc.blocks
+                .partition_point(|b| b.old.end < drawn[0].start && b.new.end < drawn[1].start),
+            doc.blocks
+                .partition_point(|b| b.old.start <= drawn[0].end || b.new.start <= drawn[1].end),
+        );
+        let (g0, g1) = (
+            main.left() + cols.gutter(),
+            main.left() + cols.gutter() + gutter_w,
+        );
+        for b in doc.blocks.get(lo..hi).unwrap_or_default() {
+            let color = kind_color(b.kind);
+            let (o0, o1) = (y_of(0, b.old.start), y_of(0, b.old.end));
+            let (n0, n1) = (y_of(1, b.new.start), y_of(1, b.new.end));
+            // An S-curve that leaves each side level. The fill thins to
+            // nothing where the ribbon runs steep, so the two edges are
+            // stroked: a line stays whole at any angle.
+            const STEPS: usize = 12;
+            let fill = color.gamma_multiply(0.30);
+            let mut mesh = egui::Mesh::default();
+            let mut upper = Vec::with_capacity(STEPS + 1);
+            let mut lower = Vec::with_capacity(STEPS + 1);
+            for i in 0..=STEPS {
+                let t = i as f32 / STEPS as f32;
+                let ease = t * t * (3.0 - 2.0 * t);
+                let x = egui::lerp(g0..=g1, t);
+                let a = egui::pos2(x, egui::lerp(o0..=n0, ease));
+                let b = egui::pos2(x, egui::lerp(o1..=n1, ease));
+                mesh.colored_vertex(a, fill);
+                mesh.colored_vertex(b, fill);
+                if i > 0 {
+                    let k = 2 * i as u32;
+                    mesh.add_triangle(k - 2, k - 1, k);
+                    mesh.add_triangle(k - 1, k, k + 1);
+                }
+                upper.push(a);
+                lower.push(b);
+            }
+            let edge = egui::Stroke::new(1.0, color.gamma_multiply(0.55));
+            p.add(egui::Shape::mesh(mesh));
+            p.add(egui::Shape::line(upper, edge));
+            p.add(egui::Shape::line(lower, edge));
+            // A side with no lines in the block gets a rule where they go.
+            let rule = egui::Stroke::new(1.0, color.gamma_multiply(0.8));
+            if b.old.is_empty() {
+                p.hline(main.left()..=g0, o0, rule);
+            }
+            if b.new.is_empty() {
+                p.hline(g1..=main.left() + cols.new_text() + cols.new_w, n0, rule);
+            }
         }
     });
     nav.scroll_y = out.state.offset.y;
@@ -984,91 +1057,77 @@ fn body(
     handle.center().x
 }
 
+/// One side's half of `row`, painted in the row-high strip `r`.
 #[allow(clippy::too_many_arguments)]
-fn paint_row(
+fn paint_line(
     p: &egui::Painter,
     r: egui::Rect,
     row: &Row,
-    block: Option<Kind>,
+    side: Side,
     cols: &Cols,
     hx: f32,
     font: &egui::FontId,
     th: &crate::theme::Theme,
 ) {
-    let tint_for = |side_old: bool| match row.kind {
-        Kind::Same => None,
-        Kind::Modified => Some(kind_color(Kind::Modified)),
-        Kind::Removed if side_old => Some(kind_color(Kind::Removed)),
-        Kind::Added if !side_old => Some(kind_color(Kind::Added)),
+    let Some(cell) = row.cell(side) else { return };
+    let tint = match (row.kind, side) {
+        (Kind::Modified, _) => Some(kind_color(Kind::Modified)),
+        (Kind::Removed, Side::Old) => Some(kind_color(Kind::Removed)),
+        (Kind::Added, Side::New) => Some(kind_color(Kind::Added)),
         _ => None,
     };
     let x = |off: f32| r.left() + off;
     // Missing on both sides of one unchanged line: nothing changed, say nothing.
     let no_eol = |c: &Option<diff::Cell>| c.as_ref().is_some_and(|c| c.no_eol);
     let same_no_eol = no_eol(&row.old) && no_eol(&row.new);
-    for (cell, num_x, text_x, side_w, old_side) in [
-        (&row.old, cols.old_num(), cols.old_text(), cols.old_w, true),
-        (&row.new, cols.new_num(), cols.new_text(), cols.new_w, false),
-    ] {
-        let side = egui::Rect::from_min_max(
-            egui::pos2(x(num_x), r.top()),
-            egui::pos2(x(text_x + side_w), r.bottom()),
+    let (num_x, text_x, side_w) = match side {
+        Side::Old => (cols.old_num(), cols.old_text(), cols.old_w),
+        Side::New => (cols.new_num(), cols.new_text(), cols.new_w),
+    };
+    let band = egui::Rect::from_min_max(
+        egui::pos2(x(num_x), r.top()),
+        egui::pos2(x(text_x + side_w), r.bottom()),
+    );
+    if let Some(t) = tint {
+        p.rect_filled(band, 0.0, t.gamma_multiply(BAND));
+    }
+    p.text(
+        egui::pos2(x(num_x + cols.num_w - cols.char_w * 0.75), r.center().y),
+        egui::Align2::RIGHT_CENTER,
+        cell.line.to_string(),
+        font.clone(),
+        th.dim,
+    );
+    let text_rect = egui::Rect::from_min_max(egui::pos2(x(text_x), r.top()), band.max);
+    let tp = p.with_clip_rect(text_rect.intersect(p.clip_rect()));
+    let x0 = text_rect.left() - hx;
+    // Char offsets come from the parser: no per-frame scan of the line.
+    let col_x = |chars: usize| x0 + chars as f32 * cols.char_w;
+    if let (Some(t), Some(hot)) = (tint, &cell.hot_chars) {
+        tp.rect_filled(
+            egui::Rect::from_x_y_ranges(col_x(hot.start)..=col_x(hot.end), r.y_range()),
+            0.0,
+            t.gamma_multiply(HOT),
         );
-        let Some(cell) = cell else {
-            if row.kind != Kind::Same {
-                p.rect_filled(side, 0.0, th.dim.gamma_multiply(0.06));
-            }
-            continue;
-        };
-        let tint = tint_for(old_side);
-        if let Some(t) = tint {
-            p.rect_filled(side, 0.0, t.gamma_multiply(BAND));
-        }
-        p.text(
-            egui::pos2(x(num_x + cols.num_w - cols.char_w * 0.75), r.center().y),
-            egui::Align2::RIGHT_CENTER,
-            cell.line.to_string(),
+    }
+    let skip = (hx / cols.char_w) as usize;
+    let take = (side_w / cols.char_w) as usize + 2;
+    let vis = visible_cell(cell, skip, take);
+    tp.text(
+        egui::pos2(x0 + skip as f32 * cols.char_w, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        &cell.text[vis],
+        font.clone(),
+        th.text,
+    );
+    if cell.no_eol && !same_no_eol {
+        tp.text(
+            egui::pos2(col_x(cell.chars) + cols.char_w, r.center().y),
+            egui::Align2::LEFT_CENTER,
+            "(no newline)",
             font.clone(),
             th.dim,
         );
-        let text_rect = egui::Rect::from_min_max(egui::pos2(x(text_x), r.top()), side.max);
-        let tp = p.with_clip_rect(text_rect.intersect(p.clip_rect()));
-        let x0 = text_rect.left() - hx;
-        // Char offsets come from the parser: no per-frame scan of the line.
-        let col_x = |chars: usize| x0 + chars as f32 * cols.char_w;
-        if let (Some(t), Some(hot)) = (tint, &cell.hot_chars) {
-            tp.rect_filled(
-                egui::Rect::from_x_y_ranges(col_x(hot.start)..=col_x(hot.end), r.y_range()),
-                0.0,
-                t.gamma_multiply(HOT),
-            );
-        }
-        let skip = (hx / cols.char_w) as usize;
-        let take = (side_w / cols.char_w) as usize + 2;
-        let vis = visible_cell(cell, skip, take);
-        tp.text(
-            egui::pos2(x0 + skip as f32 * cols.char_w, r.center().y),
-            egui::Align2::LEFT_CENTER,
-            &cell.text[vis],
-            font.clone(),
-            th.text,
-        );
-        if cell.no_eol && !same_no_eol {
-            tp.text(
-                egui::pos2(col_x(cell.chars) + cols.char_w, r.center().y),
-                egui::Align2::LEFT_CENTER,
-                "(no newline)",
-                font.clone(),
-                th.dim,
-            );
-        }
-    }
-    if let Some(k) = block {
-        let g = egui::Rect::from_min_max(
-            egui::pos2(x(cols.gutter()), r.top()),
-            egui::pos2(x(cols.gutter() + cols.gutter_w), r.bottom()),
-        );
-        p.rect_filled(g, 0.0, kind_color(k).gamma_multiply(0.30));
     }
 }
 
@@ -1610,6 +1669,8 @@ mod tests {
         let b = |r: std::ops::Range<usize>| diff::Block {
             rows: r,
             kind: diff::Kind::Modified,
+            old: 0..0,
+            new: 0..0,
         };
         let blocks = [b(2..3), b(10..12), b(40..41)];
         assert_eq!(step_block(&blocks, Some(0), 99, true), Some(1));
@@ -1728,7 +1789,7 @@ mod tests {
         view.result = Some(Ok(Diff::Doc(synthetic(5000, &[3000]))));
         run(&ctx, &mut view, vec![]);
         run(&ctx, &mut view, vec![]);
-        assert!(view.drawn.contains(&2999), "{:?}", view.drawn);
+        assert!(view.drawn[0].contains(&2999), "{:?}", view.drawn[0]);
         assert!((view.split - split).abs() < 0.01);
         // A window resize keeps the proportion rather than the px offset.
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 600.0));
@@ -1749,19 +1810,19 @@ mod tests {
         let mut view = loaded(synthetic(5000, &[100, 2000, 4000]));
         run(&ctx, &mut view, vec![]);
         run(&ctx, &mut view, vec![]);
-        assert!(view.drawn.contains(&99), "{:?}", view.drawn);
+        assert!(view.drawn[0].contains(&99), "{:?}", view.drawn[0]);
         run(&ctx, &mut view, key(egui::Key::F7, false));
         run(&ctx, &mut view, vec![]);
-        assert!(view.drawn.contains(&1999), "{:?}", view.drawn);
+        assert!(view.drawn[0].contains(&1999), "{:?}", view.drawn[0]);
         run(&ctx, &mut view, key(egui::Key::F7, false));
         run(&ctx, &mut view, vec![]);
-        assert!(view.drawn.contains(&3999), "{:?}", view.drawn);
+        assert!(view.drawn[0].contains(&3999), "{:?}", view.drawn[0]);
         run(&ctx, &mut view, key(egui::Key::F7, true));
         run(&ctx, &mut view, vec![]);
-        assert!(view.drawn.contains(&1999), "{:?}", view.drawn);
+        assert!(view.drawn[0].contains(&1999), "{:?}", view.drawn[0]);
         run(&ctx, &mut view, key(egui::Key::Home, false));
         run(&ctx, &mut view, vec![]);
-        assert_eq!(view.drawn.start, 0);
+        assert_eq!(view.drawn[0].start, 0);
     }
 
     #[test]
@@ -1773,13 +1834,57 @@ mod tests {
         let start = std::time::Instant::now();
         for _ in 0..12 {
             run(&ctx, &mut view, vec![]);
-            assert!(view.drawn.len() < 60, "{:?}", view.drawn);
+            assert!(view.drawn[0].len() < 60, "{:?}", view.drawn[0]);
         }
-        assert!(view.drawn.contains(&49_999), "{:?}", view.drawn);
+        assert!(view.drawn[0].contains(&49_999), "{:?}", view.drawn[0]);
+        assert_eq!(view.drawn[0], view.drawn[1]);
         eprintln!(
             "100k-line parse {parse_time:?}; 12 headless debug frames {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn a_long_removal_leaves_no_hole_on_the_new_side() {
+        // 1000 old lines; lines 101..=400 removed, so 700 new lines.
+        let mut s = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,1000 +1,700 @@\n".to_owned();
+        for i in 1..=1000 {
+            let mark = if (101..=400).contains(&i) { '-' } else { ' ' };
+            s += &format!("{mark}line {i}\n");
+        }
+        let Diff::Doc(doc) = diff::parse(s.as_bytes()).unwrap() else {
+            panic!("not a doc")
+        };
+        let ctx = egui::Context::default();
+        let mut view = loaded(doc);
+        run(&ctx, &mut view, vec![]);
+        run(&ctx, &mut view, vec![]);
+        // Opens level at the block. Fifteen lines further down the old side
+        // is still inside the removal; the new side is already past it,
+        // where aligned rows would show filler.
+        let opened = view.drawn.clone();
+        assert!(
+            opened[0].contains(&100) && opened[0].contains(&115),
+            "{opened:?}"
+        );
+        assert!(
+            opened[1].contains(&100) && opened[1].contains(&115),
+            "{opened:?}"
+        );
+        // Scrolling through the removal moves the old side only.
+        for _ in 0..5 {
+            run(&ctx, &mut view, key(egui::Key::ArrowDown, false));
+        }
+        run(&ctx, &mut view, vec![]);
+        assert_eq!(view.drawn[0].start, opened[0].start + 5, "{:?}", view.drawn);
+        assert_eq!(view.drawn[1], opened[1]);
+        // Each side stops at its own end and its own start.
+        run(&ctx, &mut view, key(egui::Key::End, false));
+        run(&ctx, &mut view, vec![]);
+        assert_eq!((view.drawn[0].end, view.drawn[1].end), (1000, 700));
+        run(&ctx, &mut view, key(egui::Key::Home, false));
+        run(&ctx, &mut view, vec![]);
+        assert_eq!((view.drawn[0].start, view.drawn[1].start), (0, 0));
     }
 
     #[test]
@@ -1791,7 +1896,7 @@ mod tests {
             for _ in 0..2 {
                 run(&ctx, &mut view, vec![]);
             }
-            view.drawn.len()
+            view.drawn[0].len()
         };
         let base = rows_at(crate::config::DEFAULT_FONT_SIZE);
         let zoomed = rows_at(crate::config::DEFAULT_FONT_SIZE * 2.0);

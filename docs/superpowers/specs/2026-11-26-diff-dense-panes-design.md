@@ -1,7 +1,8 @@
 # Diff window: dense panes
 
-**Status: designed, not built.** Two decisions are still the user's; see the
-end.
+**Status: built on `diff-dense-panes`, tests green, not yet judged in the
+app.** Both open decisions at the end are settled: dense panes, branched from
+`main` after `git-on-remotes` was fast-forwarded into it.
 
 ## The problem
 
