@@ -352,7 +352,8 @@ fn blob_ids(reads: &mut git::Reads, specs: &[String]) -> Result<Vec<String>, Str
 }
 
 const ROW_H: f32 = 18.0;
-const GUTTER_W: f32 = 14.0;
+/// Wide enough that a ribbon between far-apart lines keeps a visible fill.
+const GUTTER_W: f32 = 38.0;
 const STRIP_W: f32 = 8.0;
 const HBAR_H: f32 = 6.0;
 /// Narrowest a text side may be dragged, in chars.
@@ -726,11 +727,13 @@ struct Cols {
     char_w: f32,
 }
 impl Cols {
-    fn old_num(&self) -> f32 {
+    // Both number columns flank the gutter, so a band runs through its
+    // numbers straight into the ribbon.
+    fn old_text(&self) -> f32 {
         0.0
     }
-    fn old_text(&self) -> f32 {
-        self.num_w
+    fn old_num(&self) -> f32 {
+        self.old_w
     }
     fn gutter(&self) -> f32 {
         self.num_w + self.old_w
@@ -1037,12 +1040,14 @@ fn body(
         )
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
         .on_hover_text("Drag to resize; double-click to even");
-    let hot = response.hovered() || response.dragged();
-    ui.painter_at(main).vline(
-        handle.center().x,
-        main.y_range(),
-        egui::Stroke::new(1.0, if hot { th.dim } else { th.border }),
-    );
+    // Shown only under the pointer: at rest it would cut every ribbon in two.
+    if response.hovered() || response.dragged() {
+        ui.painter_at(main).vline(
+            handle.center().x,
+            main.y_range(),
+            egui::Stroke::new(1.0, th.dim),
+        );
+    }
     if response.double_clicked() {
         *split = 0.5;
         ui.ctx().request_repaint();
@@ -1085,8 +1090,8 @@ fn paint_line(
         Side::New => (cols.new_num(), cols.new_text(), cols.new_w),
     };
     let band = egui::Rect::from_min_max(
-        egui::pos2(x(num_x), r.top()),
-        egui::pos2(x(text_x + side_w), r.bottom()),
+        egui::pos2(x(num_x.min(text_x)), r.top()),
+        egui::pos2(x((num_x + cols.num_w).max(text_x + side_w)), r.bottom()),
     );
     if let Some(t) = tint {
         p.rect_filled(band, 0.0, t.gamma_multiply(BAND));
@@ -1098,7 +1103,10 @@ fn paint_line(
         font.clone(),
         th.dim,
     );
-    let text_rect = egui::Rect::from_min_max(egui::pos2(x(text_x), r.top()), band.max);
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(x(text_x), r.top()),
+        egui::pos2(x(text_x + side_w), r.bottom()),
+    );
     let tp = p.with_clip_rect(text_rect.intersect(p.clip_rect()));
     let x0 = text_rect.left() - hx;
     // Char offsets come from the parser: no per-frame scan of the line.
