@@ -18,9 +18,6 @@ pub(super) enum Tok {
     Function,
     /// Fields, config keys, markup attributes.
     Property,
-    /// Recognised only to switch colour off inside another token, such as
-    /// the `${...}` in a template string. Never stored in a `Run`.
-    Plain,
 }
 
 /// One coloured stretch of a line, in columns (chars) like `Cell::hot`.
@@ -35,31 +32,33 @@ pub(super) struct Run {
 /// `keyword.control`. Captures matching no entry (variables, operators,
 /// punctuation) stay the plain text colour: on purpose, the fewer colours on
 /// a line the easier a change is to see.
-const NAMES: &[(&str, Tok)] = &[
-    ("keyword", Tok::Keyword),
-    ("variable.builtin", Tok::Keyword),
-    ("tag", Tok::Keyword),
-    ("text.title", Tok::Keyword),
-    ("markup.heading", Tok::Keyword),
-    ("string", Tok::Str),
-    ("text.literal", Tok::Str),
-    ("markup.raw", Tok::Str),
-    ("text.uri", Tok::Str),
-    ("comment", Tok::Comment),
-    ("number", Tok::Constant),
-    ("boolean", Tok::Constant),
-    ("constant", Tok::Constant),
-    ("escape", Tok::Constant),
-    ("string.escape", Tok::Constant),
-    ("type", Tok::Type),
-    ("constructor", Tok::Type),
-    ("function", Tok::Function),
-    ("property", Tok::Property),
-    ("attribute", Tok::Property),
-    ("string.special.key", Tok::Property),
-    ("text.reference", Tok::Property),
-    ("markup.link", Tok::Property),
-    ("embedded", Tok::Plain),
+const NAMES: &[(&str, Option<Tok>)] = &[
+    ("keyword", Some(Tok::Keyword)),
+    ("variable.builtin", Some(Tok::Keyword)),
+    ("tag", Some(Tok::Keyword)),
+    ("text.title", Some(Tok::Keyword)),
+    ("markup.heading", Some(Tok::Keyword)),
+    ("string", Some(Tok::Str)),
+    ("text.literal", Some(Tok::Str)),
+    ("markup.raw", Some(Tok::Str)),
+    ("text.uri", Some(Tok::Str)),
+    ("comment", Some(Tok::Comment)),
+    ("number", Some(Tok::Constant)),
+    ("boolean", Some(Tok::Constant)),
+    ("constant", Some(Tok::Constant)),
+    ("escape", Some(Tok::Constant)),
+    ("string.escape", Some(Tok::Constant)),
+    ("type", Some(Tok::Type)),
+    ("constructor", Some(Tok::Type)),
+    ("function", Some(Tok::Function)),
+    ("property", Some(Tok::Property)),
+    ("attribute", Some(Tok::Property)),
+    ("string.special.key", Some(Tok::Property)),
+    ("text.reference", Some(Tok::Property)),
+    ("markup.link", Some(Tok::Property)),
+    // Switches colour off inside another token: the `${...}` in a template
+    // string is code, not string.
+    ("embedded", None),
 ];
 
 /// Our own queries for Markdown's block grammar; the crate's do not work
@@ -354,7 +353,7 @@ fn highlight(lang: Lang, source: &str, cancel: &AtomicBool) -> Option<Vec<Vec<Ru
         .ok()?;
     let mut lines = Lines::new(source);
     // Innermost capture last; it is the one that shows.
-    let mut open: Vec<Tok> = Vec::new();
+    let mut open: Vec<Option<Tok>> = Vec::new();
     for (n, event) in events.enumerate() {
         if n % 4096 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
@@ -364,10 +363,11 @@ fn highlight(lang: Lang, source: &str, cancel: &AtomicBool) -> Option<Vec<Vec<Ru
             HighlightEvent::HighlightEnd => {
                 open.pop();
             }
-            HighlightEvent::Source { start, end } => match open.last() {
-                None | Some(Tok::Plain) => {}
-                Some(&tok) => lines.push(start..end, tok),
-            },
+            HighlightEvent::Source { start, end } => {
+                if let Some(&Some(tok)) = open.last() {
+                    lines.push(start..end, tok);
+                }
+            }
         }
     }
     Some(lines.out)

@@ -772,7 +772,6 @@ fn tok_color(tok: Tok, th: &crate::theme::Theme) -> egui::Color32 {
         Tok::Type => th.palette[14],
         Tok::Function => th.palette[12],
         Tok::Property => th.palette[6],
-        Tok::Plain => th.text,
     }
 }
 
