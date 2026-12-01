@@ -76,7 +76,8 @@ Written in first, then agreed:
   shows the strip and one line saying Git windows do not work on a Windows
   Remote yet. The Windows half of Remote Sessions has never been run, and a
   second quoting dialect doubles the seam for a path with no test machine.
-  *(proposed)*
+  *(proposed)* Superseded 2026-12-01, once a Windows Remote existed to test
+  against: see Windows Remotes below.
 - **Git History follows a Site as Git Changes does**: the strip, the pin,
   following the focused terminal, and its reads through the seam. It was
   built last, after the first cut.
@@ -426,9 +427,90 @@ that was deleted, and a restart with a pinned window.
 
 Steps 3 to 6 are the first cut and ship together. Step 1 can land alone.
 
+## Windows Remotes (2026-12-01)
+
+Both Git windows work on a Windows Remote. The seam picks the script by the
+Remote's shell; nothing above it changed except the AI draft's path budget.
+
+Decisions:
+
+- **Git is started through .NET's `Process`, never by PowerShell's own
+  native-command call.** Windows PowerShell 5.1 drops an empty argument,
+  breaks one holding a `"`, and re-encodes what it captures. The script
+  builds the command line itself, quoted as `CommandLineToArgvW` reads it
+  back. Git then holds the Remote's own stdin, stdout and stderr, so bytes
+  pass untouched both ways.
+- **The dialogue reads its requests from `$input`**, and each argument
+  travels as base64. A .NET read of stdin hangs under sshd (Results), and
+  `$input` is text in the console's code page.
+- **A probe's answer loses its NULs**, as `$(...)` drops them on a Posix
+  Remote. Callers already read text answers that way.
+- **The scripts end through `[Environment]::Exit`.** Once `$input` is read,
+  PowerShell's `exit` waits for stdin to close, and a failed dialogue would
+  time out instead of saying why.
+- **A command past the Remote's line limit is refused with a plain
+  sentence.** The login shell is cmd, which takes 8,191 characters, and the
+  script rides in it as base64 of UTF-16. That leaves a commit message
+  about 2,000 characters. The AI draft names fewer checked paths there
+  (`WINDOWS_DRAFT_BYTES`) and reads the whole diff past that.
+
+Rejected:
+
+- *Running git by `cmd` directly.* No quoting carries a line break, a `%`
+  or a `"` through cmd intact, and a commit message holds all three.
+- *One ssh per read in place of the dialogue.* It needs no stdin, but each
+  ssh to a Windows Remote costs about 0.85 s, and the push dialog asks
+  several questions.
+- *Sending the script on stdin to lift the line limit.* Stdin already
+  carries a write's path list and the dialogue's requests. It would need a
+  length-prefixed preamble at every place the seam starts a process. Worth
+  doing if the message limit is hit in practice.
+
+Results, against one Windows Remote (Windows 11, inbox OpenSSH 9.5 with cmd
+as the login shell, Windows PowerShell 5.1, git 2.56), driven through
+`C:\Windows\System32\OpenSSH\ssh.exe`:
+
+- Arguments arrive as themselves: empty, spaces, `"`, a trailing `\`, `\"`,
+  `*`, `%PATH%`, `$HOME`, `^ & |`, a backtick, a tab, a line break and
+  non-ASCII text, compared with `git rev-parse --sq-quote`.
+- A 17 MB binary blob read with `cat-file blob` hashes to its own object
+  id. 300 KB of random bytes sent on stdin to `hash-object --stdin` hash
+  the same as on this PC.
+- Git's exit code and stderr come back as its own. A directory that is not
+  there fails with exit 1 and its name, and git never starts.
+- A line past 8,191 characters fails on the Remote with cmd's "The command
+  line is too long", so `WINDOWS_LINE_CAP` is real.
+- One read costs about 0.85 s: about 0.43 s is the ssh, the rest is
+  PowerShell starting.
+- A `git log --all -p` left blocked on a full pipe is gone from the Remote
+  within 2 s of the local reader closing.
+- `git diff --no-index -- /dev/null <file>` prints an all-added diff and
+  exits 1, as on a Posix Remote. Git for Windows understands `/dev/null`.
+- **PowerShell's .NET reads of stdin hang.** A `[Console]` read that starts
+  before the data arrives never returns, and never sees stdin close. sshd
+  hands the script an overlapped pipe (an async `FileStream` over the same
+  handle reads it), and git started by the script reads the same stdin
+  without trouble. `-InputFormat None` does not change it. `$input` yields
+  each line as it arrives. A relay through `findstr` holds everything until
+  stdin closes.
+- A stage by a NUL-separated path list on stdin, then `commit --only` with
+  a multi-line message holding both quotes, `$HOME`, a backtick, `%PATH%`
+  and non-ASCII text: `git log -1 --format=%B` returns the message
+  unchanged.
+
+The last four checks and the argument check are also the two ignored tests
+`live_windows_reads` and `live_windows_writes` in `src/git_history/git.rs`,
+which run the seam's own `ssh` arguments.
+
+In the app, by hand, the same day: Git Changes listed that Remote's
+changes and Git History loaded there. Nothing else was tried in the app.
+
+Not run on a Windows Remote: any write from the app (stage, commit, Mark
+Resolved, Rollback), the Diff window, the push dialog and a push, a pwsh 7
+Remote, and a Remote whose sshd `DefaultShell` is PowerShell.
+
 ## Follow-ups
 
-- Windows Remotes.
 - Delete and Add to .gitignore on a Remote.
 - Pull or fetch, which is how a Remote's commits reach this PC's checkout
   and is the first thing a user will want after pushing from one.

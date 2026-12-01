@@ -250,7 +250,10 @@ On a Remote:
   until Retry. A failure shows only when the next page is asked for.
 - Commit details read line-separated (`METADATA` in `details.rs`), not
   NUL-separated: a Remote's text answers go through `$(...)`, which drops
-  NULs. The trailing `.` keeps the message's own end.
+  NULs (a Windows Remote's script drops them too, to match). The trailing
+  `.` keeps the message's own end.
+- A Windows Remote runs the same reads through PowerShell scripts. Each ssh
+  costs about 0.85 s there, against about 0.3 s on a Posix Remote.
 
 A re-read (pill, silent, Refresh, or a scope change) keeps the old rows
 and count painted until the new stream's first page lands, then swaps them

@@ -13,8 +13,20 @@ is for changing the feature.
 
 ## Gotchas
 
-- **Every Windows-Remote claim is untested.** No Windows Remote has existed to
-  try. That covers the PowerShell scripts, `curl.exe` in the reply note,
+- **Only the Git windows have run on a Windows Remote.** Their scripts
+  (`ps_remote_script`, `ps_probed_script`, `ps_dialogue_script` in
+  `src/git_history/git.rs`) were checked against one on 2026-12-01; the
+  results are in `docs/superpowers/specs/2026-11-25-git-on-remotes-design.md`.
+  Three things found there apply to any PowerShell script sent over ssh:
+  - A .NET read of stdin (`[Console]::OpenStandardInput`, `[Console]::In`)
+    that starts before the data arrives never returns. Read lines from
+    `$input`. A child process the script starts reads stdin without trouble.
+  - Once `$input` is read, `exit` waits for stdin to close. End with
+    `[Environment]::Exit`.
+  - An alias wins over a function of the same name. A function named `r`
+    runs `Invoke-History`.
+- **Every other Windows-Remote claim is untested.** That covers the Session
+  launch scripts, `curl.exe` in the reply note,
   `WINDOWS_LINE_CAP`, the 5.1 argument escaping (`legacy_native`,
   `legacy_passable`) and resize through two ConPTYs. These were checked only by
   running encoded lines through local cmd → pwsh and cmd → 5.1, with no SSH.

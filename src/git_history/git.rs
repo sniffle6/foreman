@@ -26,8 +26,8 @@ pub(super) enum GitError {
     TooLarge,
     /// Non-zero exit; carries trimmed stderr (may be empty).
     Failed(String),
-    /// The Site cannot run git: its Remote is gone or not Posix, or the
-    /// command cannot be sent there. Nothing was started.
+    /// The Site cannot run git: its Remote is gone, or the command cannot
+    /// be sent there. Nothing was started.
     Site(String),
     /// `ssh` itself failed (exit 255: unreachable, host key, sign-in);
     /// carries its stderr as it printed it.
@@ -228,6 +228,22 @@ fn command(site: &Site, args: &[&str], access: Access) -> Result<Command, GitErr
     Ok(piped(cmd))
 }
 
+/// Whether `site` is a Windows Remote, whose command line is far shorter
+/// than a Posix one's. Reads the Remotes in Settings: worker threads only.
+/// Under test, where no Remote is ever reached, it reads nothing and says
+/// no.
+pub(super) fn on_windows(site: &Site) -> bool {
+    let Site::Remote { remote, .. } = site else {
+        return false;
+    };
+    if !crate::remote_probe::network_allowed() {
+        return false;
+    }
+    let remotes = crate::config::Settings::load().remotes;
+    crate::remote::find(&remotes, remote)
+        .is_ok_and(|r| r.shell != crate::remote::RemoteShell::Posix)
+}
+
 /// `ssh` with the argv `build` makes from the Remotes in Settings, refused
 /// under test before the settings file is read.
 fn remote_command(
@@ -253,7 +269,7 @@ fn piped(mut cmd: Command) -> Command {
 }
 
 /// Pure: the `ssh` argv (after `ssh`) that runs `git --no-pager <args>` in
-/// `dir` on the Remote named `remote`. Posix Remotes only.
+/// `dir` on the Remote named `remote`.
 fn ssh_argv(
     remotes: &[crate::remote::Remote],
     remote: &str,
@@ -261,9 +277,14 @@ fn ssh_argv(
     args: &[&str],
     access: Access,
 ) -> Result<Vec<String>, GitError> {
-    ssh_wrap(remotes, remote, dir, args, || {
-        remote_script(dir, args, access)
-    })
+    ssh_wrap(
+        remotes,
+        remote,
+        dir,
+        args,
+        || remote_script(dir, args, access),
+        || ps_remote_script(dir, args, access),
+    )
 }
 
 /// What git adds to `remote_browse::ssh_args`: a link that dies silently
@@ -286,26 +307,26 @@ fn git_ssh_args(target: &str, line: String) -> Vec<String> {
     argv
 }
 
-/// Pure: the `ssh` argv for `script` (which runs in `dir` and passes on
-/// `args`), after the checks every Remote command gets.
+/// Pure: the `ssh` argv for the Remote's script (`posix` or `ps`, by its
+/// shell; each runs in `dir` and passes on `args`), after the checks every
+/// Remote command gets.
 fn ssh_wrap<'a>(
     remotes: &[crate::remote::Remote],
     remote: &str,
     dir: &str,
     args: impl IntoIterator<Item = &'a &'a str>,
-    script: impl FnOnce() -> String,
+    posix: impl FnOnce() -> String,
+    ps: impl FnOnce() -> String,
 ) -> Result<Vec<String>, GitError> {
     let r = crate::remote::find(remotes, remote).map_err(GitError::Site)?;
-    if r.shell != crate::remote::RemoteShell::Posix {
-        return Err(GitError::Site(format!(
-            "Git windows do not work on a Windows Remote yet ({})",
-            r.name
-        )));
-    }
     if dir.contains('\0') || args.into_iter().any(|a| a.contains('\0')) {
         return Err(GitError::Site("a Git argument holds a NUL byte".into()));
     }
-    let line = crate::remote::posix_line(&script());
+    // A Windows Remote's login shell is cmd, which takes 8,191 characters:
+    // a commit message of a few thousand is already past it.
+    let line = crate::remote_browse::remote_line(r.shell, posix, ps).ok_or_else(|| {
+        GitError::Site("the Git command is too long to send to a Windows Remote".into())
+    })?;
     let argv = git_ssh_args(&r.target, line);
     if local_line_len(&argv) > LOCAL_LINE_CAP {
         return Err(GitError::Site(
@@ -347,6 +368,145 @@ fn git_line(args: &[&str]) -> String {
         s.push_str(&crate::remote::sh_quote(a));
     }
     s
+}
+
+/// The Windows scripts (PowerShell 5.1 and pwsh) start git themselves,
+/// through .NET's `Process`, and never through PowerShell's own native
+/// command call: 5.1 drops an empty argument and breaks one holding a `"`,
+/// and it decodes and re-encodes whatever it captures. Started this way git
+/// gets the Remote's own stdin, stdout and stderr handles, so bytes pass
+/// untouched both ways. Checked against a real Windows Remote (inbox
+/// OpenSSH, cmd as the login shell): `docs/remote-sessions.md`.
+///
+/// Opens every Windows script: any PowerShell error is one plain line on
+/// stderr and exit 1 (uncaught, 5.1 prints XML there), and `$d` is the
+/// directory. The scripts end through `[Environment]::Exit`: once `$input`
+/// is read, PowerShell's own `exit` waits for stdin to close, and a failed
+/// dialogue would hang instead of saying why.
+const PS_OPEN: &str = "$ErrorActionPreference='Stop'\n\
+$ProgressPreference='SilentlyContinue'\n\
+function fail($m){$b=[Text.Encoding]::UTF8.GetBytes($m+\"`n\");[Console]::OpenStandardError().Write($b,0,$b.Length);[Environment]::Exit(1)}\n\
+trap{fail ($_.Exception.GetBaseException().Message)}\n\
+$d=";
+
+/// After the directory: refuse one that is not there (as `cd` does on a
+/// Posix Remote), then `quote`, one argument as `CommandLineToArgvW` reads it
+/// back, and the start of `info`, git's start info for the arguments `$a`.
+const PS_ENTER: &str = "\n\
+if(-not(Test-Path -LiteralPath $d -PathType Container)){fail ('cd: '+$d+': No such directory')}\n\
+function quote($a){if($a -ne '' -and $a -notmatch '[\\s\"]'){return $a};'\"'+(($a -replace '(\\\\*)\"','$1$1\\\"') -replace '(\\\\+)\\z','$1$1')+'\"'}\n\
+function info($a){\n\
+$i=New-Object Diagnostics.ProcessStartInfo\n\
+$i.FileName='git'\n\
+$i.UseShellExecute=$false\n\
+$i.WorkingDirectory=$d\n\
+$i.EnvironmentVariables['GIT_TERMINAL_PROMPT']='0'\n";
+
+/// A read's line in `g`.
+const PS_NO_LOCKS: &str = "$i.EnvironmentVariables['GIT_OPTIONAL_LOCKS']='0'\n";
+
+const PS_ARGUMENTS: &str = "$i.Arguments=(@('--no-pager')+$a|ForEach-Object{quote $_}) -join ' '\n\
+$i}\n";
+
+/// `probe`, one probe's frame as [`probed_script`] writes it (`$both`: stderr
+/// kept with stdout and a failure framed as `2<text>`, the dialogue's
+/// check), and `last`, the last read: git on the Remote's own stdout, then its
+/// exit. Git's stdin is closed in both, so nothing can eat a request. `put`
+/// writes an answer without its NULs, as `$(...)` drops them on a Posix
+/// Remote: one inside an answer would end its frame early.
+const PS_FRAMES: &str = "$o=[Console]::OpenStandardOutput()\n\
+function put($s){$b=$s.ToArray();if([Array]::IndexOf($b,[byte]0) -ge 0){$b=[byte[]]@($b -ne 0)};$o.Write($b,0,$b.Length)}\n\
+function probe($a,$both){\n\
+$i=info $a\n\
+$i.RedirectStandardInput=$true\n\
+$i.RedirectStandardOutput=$true\n\
+$i.RedirectStandardError=$true\n\
+$p=[Diagnostics.Process]::Start($i)\n\
+$p.StandardInput.Close()\n\
+$e=New-Object IO.MemoryStream\n\
+$t=$p.StandardError.BaseStream.CopyToAsync($e)\n\
+$m=New-Object IO.MemoryStream\n\
+$p.StandardOutput.BaseStream.CopyTo($m)\n\
+$t.Wait()\n\
+$p.WaitForExit()\n\
+if($p.ExitCode -eq 0){$o.WriteByte(48);put $m;if($both){put $e}}\n\
+elseif($both){$o.WriteByte(50);put $m;put $e}\n\
+else{$o.WriteByte(49)}\n\
+$o.WriteByte(0)\n\
+$o.Flush()}\n\
+function last($a){\n\
+$i=info $a\n\
+$i.RedirectStandardInput=$true\n\
+$p=[Diagnostics.Process]::Start($i)\n\
+$p.StandardInput.Close()\n\
+$p.WaitForExit()\n\
+[Environment]::Exit($p.ExitCode)}\n";
+
+/// The request loop of [`ps_dialogue_script`]. The lines come from
+/// PowerShell's own `$input`, never from a .NET read of stdin: sshd on
+/// Windows hands the script an overlapped pipe, and a .NET read that starts
+/// before the next request arrives never returns. `$input` is text in the
+/// console's code page, so each argument is base64 ([`Requests::Base64`]).
+const PS_DIALOGUE: &str = "$in=$input\n\
+while($in.MoveNext()){\n\
+$op=[string]$in.Current\n\
+$a=@()\n\
+while($in.MoveNext() -and ($l=[string]$in.Current) -ne '.'){$a+=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l.Substring(1)))}\n\
+if($op -eq 'x'){last $a}\n\
+probe $a ($op -eq 'e')}\n";
+
+/// `dir` as a PowerShell expression: home through `$HOME`, the rest quoted
+/// once.
+fn ps_dir(dir: &str) -> String {
+    match crate::remote::home_relative(dir) {
+        Some("") => "$HOME".to_owned(),
+        Some(rest) => format!("(Join-Path $HOME {})", crate::remote::ps_quote(rest)),
+        None if dir.is_empty() => "$HOME".to_owned(),
+        None => crate::remote::ps_quote(dir),
+    }
+}
+
+/// What every Windows script starts with: into `dir`, and `g` with the
+/// environment.
+fn ps_head(dir: &str, access: Access) -> String {
+    let mut s = format!("{PS_OPEN}{}{PS_ENTER}", ps_dir(dir));
+    if access == Access::Read {
+        s.push_str(PS_NO_LOCKS);
+    }
+    s.push_str(PS_ARGUMENTS);
+    s
+}
+
+/// `args` as a PowerShell array of strings, each quoted once.
+fn ps_array(args: &[&str]) -> String {
+    let words: Vec<String> = args.iter().map(|a| crate::remote::ps_quote(a)).collect();
+    format!("@({})", words.join(","))
+}
+
+/// [`remote_script`] for a Windows Remote. Git takes the script's own
+/// stdin, so a write's path list reaches it.
+fn ps_remote_script(dir: &str, args: &[&str], access: Access) -> String {
+    format!(
+        "{}$p=[Diagnostics.Process]::Start((info {}))\n$p.WaitForExit()\n[Environment]::Exit($p.ExitCode)\n",
+        ps_head(dir, access),
+        ps_array(args)
+    )
+}
+
+/// [`probed_script`] for a Windows Remote: the same frames.
+fn ps_probed_script(dir: &str, probes: &[&[&str]], last: &[&str]) -> String {
+    let mut s = ps_head(dir, Access::Read);
+    s.push_str(PS_FRAMES);
+    for probe in probes {
+        s.push_str(&format!("probe {} $false\n", ps_array(probe)));
+    }
+    s.push_str(&format!("last {}\n", ps_array(last)));
+    s
+}
+
+/// [`dialogue_script`] for a Windows Remote: the same requests and frames.
+fn ps_dialogue_script(dir: &str) -> String {
+    format!("{}{PS_FRAMES}{PS_DIALOGUE}", ps_head(dir, Access::Read))
 }
 
 /// The Remote script for [`output_probed`]: each probe's exit and stdout as
@@ -566,9 +726,14 @@ pub(super) fn output_probed(
             }
             let every = probes.iter().flat_map(|p| p.iter()).chain(last);
             let cmd = remote_command(|remotes| {
-                ssh_wrap(remotes, remote, dir, every, || {
-                    probed_script(dir, probes, last)
-                })
+                ssh_wrap(
+                    remotes,
+                    remote,
+                    dir,
+                    every,
+                    || probed_script(dir, probes, last),
+                    || ps_probed_script(dir, probes, last),
+                )
             })?;
             let (_, stdout, exit) = start(cmd, true, cancel, Some(timeout), false)?;
             let bytes = collect((stdout, exit), cap)?;
@@ -599,7 +764,19 @@ pub(super) struct Reads<'a> {
     /// The Remote link's limit. A [`stream`](Self::stream) lifts it: the
     /// reads before it are bounded, the stream is not.
     link_timeout: Duration,
+    /// How a Remote link's requests are written.
+    requests: Requests,
     at: At,
+}
+
+/// How a request's arguments ride to the Remote's script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requests {
+    /// As themselves: a Posix Remote's script reads stdin as bytes.
+    Plain,
+    /// As base64 of their UTF-8. A Windows Remote's script gets its lines
+    /// from PowerShell, which decodes them in the console's code page.
+    Base64,
 }
 
 enum At {
@@ -674,17 +851,31 @@ impl<'a> Reads<'a> {
     /// has none either). A dead link still ends by itself (`KEEP_ALIVE`),
     /// and cancel ends it.
     pub(super) fn streaming(site: &Site, cancel: &'a Arc<AtomicBool>, timeout: Duration) -> Self {
+        let mut requests = Requests::Plain;
         let at = match site {
             Site::Local(_) => At::Local(site.clone()),
             Site::Remote { remote, dir } => At::Unstarted(remote_command(|remotes| {
+                let windows = crate::remote::find(remotes, remote)
+                    .is_ok_and(|r| r.shell != crate::remote::RemoteShell::Posix);
+                if windows {
+                    requests = Requests::Base64;
+                }
                 let none: [&str; 0] = [];
-                ssh_wrap(remotes, remote, dir, &none, || dialogue_script(dir))
+                ssh_wrap(
+                    remotes,
+                    remote,
+                    dir,
+                    &none,
+                    || dialogue_script(dir),
+                    || ps_dialogue_script(dir),
+                )
             })),
         };
         Self {
             cancel,
             timeout,
             link_timeout: STREAM_PREAMBLE,
+            requests,
             at,
         }
     }
@@ -695,7 +886,16 @@ impl<'a> Reads<'a> {
             cancel,
             timeout,
             link_timeout: timeout,
+            requests: Requests::Plain,
             at: At::Unstarted(Ok(piped(cmd))),
+        }
+    }
+    /// [`over`](Self::over) for the Windows script: a local PowerShell.
+    #[cfg(test)]
+    fn over_windows(cmd: Command, cancel: &'a Arc<AtomicBool>, timeout: Duration) -> Self {
+        Self {
+            requests: Requests::Base64,
+            ..Self::over(cmd, cancel, timeout)
         }
     }
     /// [`over`](Self::over), ending in a stream, as [`streaming`](Self::streaming).
@@ -778,7 +978,7 @@ impl<'a> Reads<'a> {
                 Err(e) => Err(e),
             };
         }
-        let request = request(b'p', args)?;
+        let request = request(b'p', args, self.requests)?;
         self.over_link(|link| link.send(&request).and_then(|_| link.answer(cap)))
     }
     /// A read whose failure keeps git's own text on both Sites: a Remote
@@ -790,7 +990,7 @@ impl<'a> Reads<'a> {
             return output(site, args, self.cancel, ANSWER_CAP, self.timeout)
                 .map(|b| String::from_utf8_lossy(&b).trim().to_owned());
         }
-        let request = request(b'e', args)?;
+        let request = request(b'e', args, self.requests)?;
         let bytes =
             self.over_link(|link| link.send(&request).and_then(|_| link.raw(ANSWER_CAP)))?;
         let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_owned();
@@ -824,7 +1024,7 @@ impl<'a> Reads<'a> {
             let (stdout, exit) = spawn(site, args, self.cancel, None)?;
             return Ok((BufReader::new(stdout), exit));
         }
-        let request = request(b'x', args)?;
+        let request = request(b'x', args, self.requests)?;
         self.over_link(|link| link.send(&request))?;
         let At::Open(mut link) = std::mem::replace(&mut self.at, At::Closed(None)) else {
             return Err(GitError::Io(CLOSED.into()));
@@ -844,7 +1044,7 @@ impl<'a> Reads<'a> {
         if let At::Local(site) = &self.at {
             return output(site, args, self.cancel, cap, self.timeout);
         }
-        let request = request(b'x', args)?;
+        let request = request(b'x', args, self.requests)?;
         let link = self.link()?;
         link.send(&request)?;
         link.stdin = None;
@@ -886,10 +1086,12 @@ pub(super) fn dialogue_script(dir: &str) -> String {
     s
 }
 
-/// One request to [`dialogue_script`]: `op` on a line, each argument on its
-/// own line behind a `:` (so an empty one survives), then `.`. An argument
-/// cannot hold a line break or a NUL; none of the dialog's do.
-fn request(op: u8, args: &[&str]) -> Result<String, GitError> {
+/// One request to [`dialogue_script`] or [`ps_dialogue_script`]: `op` on a
+/// line, each argument on its own line behind a `:` (so an empty one
+/// survives), then `.`. An argument cannot hold a line break or a NUL; none
+/// of the dialog's do.
+fn request(op: u8, args: &[&str], form: Requests) -> Result<String, GitError> {
+    use base64::Engine as _;
     let mut s = format!("{}\n", op as char);
     for a in args {
         if a.contains(['\n', '\0']) {
@@ -898,7 +1100,12 @@ fn request(op: u8, args: &[&str]) -> Result<String, GitError> {
             ));
         }
         s.push(':');
-        s.push_str(a);
+        match form {
+            Requests::Plain => s.push_str(a),
+            Requests::Base64 => {
+                s.push_str(&base64::engine::general_purpose::STANDARD.encode(a.as_bytes()))
+            }
+        }
         s.push('\n');
     }
     s.push_str(".\n");
@@ -1011,14 +1218,19 @@ pub(super) fn write_script(dir: &str, args: &[&str]) -> String {
     remote_script(dir, args, Access::Write)
 }
 
-/// Whether a read of `args` in `dir` fits the local `ssh` command line, for
-/// a Remote whose target is `target`.
+/// Whether a read of `args` in `dir` can be sent to a Remote whose target is
+/// `target` and whose shell is `shell`.
 #[cfg(test)]
-pub(super) fn sendable(target: &str, dir: &str, args: &[&str]) -> bool {
+pub(super) fn sendable(
+    shell: crate::remote::RemoteShell,
+    target: &str,
+    dir: &str,
+    args: &[&str],
+) -> bool {
     let remotes = [crate::remote::Remote {
         name: "box".into(),
         target: target.into(),
-        shell: crate::remote::RemoteShell::Posix,
+        shell,
         base: String::new(),
         dirs: Default::default(),
     }];
@@ -1299,7 +1511,7 @@ mod tests {
     }
 
     /// What the builder refuses, each as `GitError::Site` with nothing
-    /// started: a deleted Remote, a Windows one, a NUL, a line too long.
+    /// started: a deleted Remote, a NUL, a line too long.
     #[test]
     fn the_builder_refuses_what_cannot_run() {
         let posix = remotes(RemoteShell::Posix);
@@ -1315,11 +1527,6 @@ mod tests {
         };
         assert!(refused(&posix, "gone", "~/app", &["status"]).contains("no Remote named"));
         assert!(refused(&[], "box", "~/app", &["status"]).contains("none are set up"));
-        for shell in [RemoteShell::Pwsh, RemoteShell::WindowsPowerShell] {
-            assert!(
-                refused(&remotes(shell), "box", "~/app", &["status"]).contains("Windows Remote")
-            );
-        }
         assert!(refused(&posix, "box", "~/a\0b", &["status"]).contains("NUL"));
         assert!(refused(&posix, "box", "~/app", &["add", "a\0b"]).contains("NUL"));
         // The cap binds on the whole local command line: find the longest
@@ -1523,7 +1730,8 @@ mod tests {
             "box",
             "~/app",
             every.iter().flat_map(|p| p.iter()),
-            || String::new(),
+            String::new,
+            String::new,
         );
         assert!(matches!(refused, Err(GitError::Site(why)) if why.contains("NUL")));
     }
@@ -1645,15 +1853,30 @@ mod tests {
         assert_eq!(
             request(
                 b'p',
-                &["rev-parse", "--verify", "-q", "refs/remotes/origin/it's"]
+                &["rev-parse", "--verify", "-q", "refs/remotes/origin/it's"],
+                Requests::Plain
             )
             .unwrap(),
             "p\n:rev-parse\n:--verify\n:-q\n:refs/remotes/origin/it's\n.\n"
         );
         // An empty argument and one that is just a dot both survive.
-        assert_eq!(request(b'x', &["", "."]).unwrap(), "x\n:\n:.\n.\n");
-        for bad in ["a\nb", "a\0b"] {
-            assert!(matches!(request(b'p', &[bad]), Err(GitError::Site(_))));
+        assert_eq!(
+            request(b'x', &["", "."], Requests::Plain).unwrap(),
+            "x\n:\n:.\n.\n"
+        );
+        // A Windows Remote's arguments are base64 of their UTF-8, so the
+        // console's code page there never touches them.
+        assert_eq!(
+            request(b'e', &["", ".", "é x"], Requests::Base64).unwrap(),
+            "e\n:\n:Lg==\n:w6kgeA==\n.\n"
+        );
+        for form in [Requests::Plain, Requests::Base64] {
+            for bad in ["a\nb", "a\0b"] {
+                assert!(matches!(
+                    request(b'p', &[bad], form),
+                    Err(GitError::Site(_))
+                ));
+            }
         }
     }
 
@@ -1751,6 +1974,586 @@ mod tests {
             matches!(&dead, Err(GitError::Failed(why)) if why.contains("went away")),
             "{dead:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // A Windows Remote: the PowerShell scripts
+    // -----------------------------------------------------------------------
+
+    const PS_FLAGS: [&str; 3] = ["-NoLogo", "-NoProfile", "-NonInteractive"];
+
+    /// A PowerShell on this PC (5.1 first: it is what a Windows Remote has
+    /// for certain), or `None`.
+    fn powershell() -> Option<&'static str> {
+        ["powershell", "pwsh"].into_iter().find(|exe| {
+            Command::new(exe)
+                .args(PS_FLAGS)
+                .args(["-Command", "exit 0"])
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    /// `script` as a Windows Remote runs it, minus the ssh.
+    fn ps_command(exe: &str, script: &str) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.args(PS_FLAGS)
+            .args(["-EncodedCommand", &crate::remote::utf16le_b64(script)]);
+        cmd
+    }
+
+    /// A repository in a folder whose name holds a space and a quote.
+    fn odd_repo() -> (tempfile::TempDir, PathBuf, String) {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("it's my app");
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-b", "main"]);
+        let text = dir.to_string_lossy().into_owned();
+        (home, dir, text)
+    }
+
+    /// What each Windows script adds to the shared head, as exact text: the
+    /// directory (home through `$HOME`), the read environment, and every
+    /// argument quoted once as a PowerShell string.
+    #[test]
+    fn the_windows_scripts_carry_the_directory_and_arguments_as_strings() {
+        let tail = |script: String, head: &str| {
+            script
+                .strip_prefix(head)
+                .unwrap_or_else(|| panic!("{script}"))
+                .to_owned()
+        };
+        let read = ps_head("~/my app", Access::Read);
+        let write = ps_head(r"C:\code\it's", Access::Write);
+        assert!(read.contains("\n$d=(Join-Path $HOME 'my app')\n"), "{read}");
+        assert!(write.contains("\n$d='C:\\code\\it''s'\n"), "{write}");
+        assert!(ps_head("~", Access::Read).contains("\n$d=$HOME\n"));
+        assert!(read.contains("$i.EnvironmentVariables['GIT_TERMINAL_PROMPT']='0'"));
+        assert!(write.contains("$i.EnvironmentVariables['GIT_TERMINAL_PROMPT']='0'"));
+        let locks = "$i.EnvironmentVariables['GIT_OPTIONAL_LOCKS']='0'";
+        assert!(read.contains(locks) && !write.contains(locks));
+        assert_eq!(
+            tail(
+                ps_remote_script(
+                    r"C:\code\it's",
+                    &["commit", "-m", "Fix it's \"quoted\"\n\nBody $HOME `x`\n"],
+                    Access::Write
+                ),
+                &write
+            ),
+            "$p=[Diagnostics.Process]::Start((info @('commit','-m','Fix it''s \"quoted\"\n\nBody $HOME `x`\n')))\n\
+             $p.WaitForExit()\n\
+             [Environment]::Exit($p.ExitCode)\n"
+        );
+        assert_eq!(
+            tail(
+                ps_probed_script(
+                    "~/my app",
+                    &[&["rev-parse", "-q", "--verify", "MERGE_HEAD"], &[]],
+                    &["status", "-z"]
+                ),
+                &format!("{read}{PS_FRAMES}")
+            ),
+            "probe @('rev-parse','-q','--verify','MERGE_HEAD') $false\n\
+             probe @() $false\n\
+             last @('status','-z')\n"
+        );
+        assert_eq!(
+            ps_dialogue_script("~/my app"),
+            format!("{read}{PS_FRAMES}{PS_DIALOGUE}")
+        );
+    }
+
+    /// A Windows Remote's argv is the same `ssh` around `remote_line`'s
+    /// PowerShell wrap, for both PowerShells; a line past what its login
+    /// shell takes is refused before anything starts.
+    #[test]
+    fn a_windows_remote_site_is_one_ssh_with_the_encoded_script() {
+        let args = ["status", "-z"];
+        for (shell, exe) in [
+            (RemoteShell::WindowsPowerShell, "powershell"),
+            (RemoteShell::Pwsh, "pwsh"),
+        ] {
+            let argv = ssh_argv(&remotes(shell), "box", r"C:\app", &args, Access::Read).unwrap();
+            let line = format!(
+                "{exe} -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+                crate::remote::utf16le_b64(&ps_remote_script(r"C:\app", &args, Access::Read))
+            );
+            assert_eq!(argv, git_ssh_args("me@box", line));
+            assert!(argv[11].len() <= crate::remote::WINDOWS_LINE_CAP);
+            // A commit message that fits goes; one past the cap does not.
+            let commit = |n: usize| {
+                let m = "m".repeat(n);
+                ssh_argv(
+                    &remotes(shell),
+                    "box",
+                    r"C:\app",
+                    &["commit", "-m", &m],
+                    Access::Write,
+                )
+            };
+            assert!(commit(1500).is_ok());
+            assert!(
+                matches!(commit(4000), Err(GitError::Site(why)) if why.contains("Windows Remote")),
+            );
+        }
+        // The longest script, the dialogue, goes with a long directory.
+        let long = format!(r"C:\{}", "d".repeat(260));
+        let none: [&str; 0] = [];
+        let argv = ssh_wrap(
+            &remotes(RemoteShell::WindowsPowerShell),
+            "box",
+            &long,
+            &none,
+            || unreachable!(),
+            || ps_dialogue_script(&long),
+        );
+        assert!(argv.is_ok(), "{argv:?}");
+    }
+
+    /// The Windows script run by a real PowerShell against a real `git`:
+    /// it lands in a directory with a space and a quote, every argument
+    /// arrives as itself, the environment is the read's or the write's,
+    /// stdin reaches git as bytes, and git's exit and stderr come back as
+    /// its own. Skips when no PowerShell is on PATH.
+    #[test]
+    fn a_real_powershell_hands_git_every_argument_intact() {
+        let Some(exe) = powershell() else {
+            eprintln!("skipped: no PowerShell");
+            return;
+        };
+        let (_home, dir, text) = odd_repo();
+        let odd = [
+            "",
+            "two words",
+            "say \"hi\"",
+            "it's",
+            "trail\\",
+            "trail space\\",
+            "q\\\"mix",
+            "\\\\\"",
+            "*",
+            "%PATH%",
+            "$HOME",
+            "a^b&c|d",
+            "`tick",
+            "tab\there",
+            "line\nbreak",
+            "slash then break\\\n",
+            "é 日本",
+            "-m",
+            "{0}",
+        ];
+        let mut args = vec!["rev-parse", "--sq-quote"];
+        args.extend(odd);
+        let direct = Command::new("git")
+            .current_dir(&dir)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(direct.status.success() && !direct.stdout.is_empty());
+        let env = [
+            "-c",
+            "alias.env=!echo \"$GIT_TERMINAL_PROMPT/${GIT_OPTIONAL_LOCKS-unset}\"",
+            "env",
+        ];
+        for (access, locks) in [(Access::Read, "0/0"), (Access::Write, "0/unset")] {
+            let run = |args: &[&str]| {
+                ps_command(exe, &ps_remote_script(&text, args, access))
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap()
+            };
+            let out = run(&args);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&direct.stdout)
+            );
+            assert!(out.stderr.is_empty(), "{out:?}");
+            assert_eq!(String::from_utf8_lossy(&run(&env).stdout).trim(), locks);
+            let top = run(&["rev-parse", "--show-toplevel"]);
+            assert!(
+                String::from_utf8_lossy(&top.stdout)
+                    .trim()
+                    .ends_with("/it's my app"),
+                "{top:?}"
+            );
+        }
+        // Stdin is git's, byte for byte (a commit's path list rides it).
+        let bytes = [0u8, 1, 2, 255, b'\r', b'\n', b'x', 0];
+        let hash = |mut cmd: Command| {
+            cmd.current_dir(&dir).stdin(Stdio::piped());
+            let mut child = piped(cmd).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let stdin_args = ["hash-object", "--stdin"];
+        let mut direct = Command::new("git");
+        direct.args(stdin_args);
+        assert_eq!(
+            hash(ps_command(
+                exe,
+                &ps_remote_script(&text, &stdin_args, Access::Write)
+            )),
+            hash(direct)
+        );
+        // Git's failure is git's: its exit code and its stderr.
+        let bad = ps_command(
+            exe,
+            &ps_remote_script(&text, &["rev-parse", "--verify", "nope"], Access::Read),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+        assert_eq!(bad.status.code(), Some(128), "{bad:?}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("fatal"));
+        assert!(bad.stdout.is_empty());
+        // A directory that is not there fails by name, and git never runs.
+        let gone = format!("{text}{}not here", std::path::MAIN_SEPARATOR);
+        let gone = ps_command(exe, &ps_remote_script(&gone, &["status"], Access::Read))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(gone.status.code(), Some(1), "{gone:?}");
+        assert!(String::from_utf8_lossy(&gone.stderr).contains("not here"));
+        assert!(gone.stdout.is_empty());
+    }
+
+    /// The Windows probed script run by a real PowerShell and `git`: a
+    /// probe's stdout comes back trimmed and its stderr is gone, a failing
+    /// probe is `None`, and the last read's bytes (NULs and all) follow
+    /// untouched. Skips when no PowerShell is on PATH.
+    #[test]
+    fn a_real_powershell_frames_the_probes() {
+        let Some(exe) = powershell() else {
+            eprintln!("skipped: no PowerShell");
+            return;
+        };
+        let (_home, dir, text) = odd_repo();
+        std::fs::write(dir.join("x y.txt"), "x").unwrap();
+        std::fs::write(dir.join("z.txt"), "z").unwrap();
+        let script = ps_probed_script(
+            &text,
+            &[
+                &["rev-parse", "--is-inside-work-tree"],
+                &["rev-parse", "--verify", "nope"],
+                &["rev-parse", "--sq-quote", "a b", ""],
+                // A NUL in an answer is dropped, as `$(...)` drops it on a
+                // Posix Remote: it would end the frame early.
+                &["ls-files", "-z", "--others"],
+            ],
+            &["ls-files", "-z", "--others"],
+        );
+        let out = ps_command(exe, &script)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (answers, rest) = split_probes(out.stdout, 4).unwrap();
+        assert_eq!(
+            answers,
+            [
+                Some("true".to_owned()),
+                None,
+                Some("'a b' ''".to_owned()),
+                Some("x y.txtz.txt".to_owned())
+            ]
+        );
+        assert_eq!(rest, b"x y.txt\0z.txt\0");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "");
+    }
+
+    /// `Reads` over a real PowerShell running the Windows dialogue script
+    /// against a real `git`: each read gets its arguments intact, a read
+    /// git answers no to is `None`, a check keeps git's own failure text,
+    /// the last read's bytes come back untouched or its stderr when it
+    /// fails, and a directory that is not there fails the read with why.
+    /// Skips when no PowerShell is on PATH.
+    #[test]
+    fn a_real_powershell_answers_reads_one_at_a_time() {
+        let Some(exe) = powershell() else {
+            eprintln!("skipped: no PowerShell");
+            return;
+        };
+        let (_home, dir, text) = odd_repo();
+        std::fs::write(dir.join("x y.txt"), "x").unwrap();
+        let never = flag(false);
+        let over = |dir: &str| {
+            Reads::over_windows(
+                ps_command(exe, &ps_dialogue_script(dir)),
+                &never,
+                Duration::from_secs(60),
+            )
+        };
+        let mut reads = over(&text);
+        assert_eq!(
+            reads.ask(&[
+                "rev-parse",
+                "--sq-quote",
+                "",
+                "-x y",
+                "it is \"so\"",
+                ".",
+                "é"
+            ]),
+            Ok(Some("'' '-x y' 'it is \"so\"' '.' 'é'".to_owned()))
+        );
+        assert_eq!(
+            reads.ask(&["rev-parse", "--is-inside-work-tree"]),
+            Ok(Some("true".to_owned()))
+        );
+        assert_eq!(reads.ask(&["rev-parse", "--verify", "nope"]), Ok(None));
+        assert_eq!(
+            reads.check(&["rev-parse", "--is-inside-work-tree"]),
+            Ok("true".to_owned())
+        );
+        let no = reads.check(&["rev-parse", "--verify", "nope"]);
+        assert!(
+            matches!(&no, Err(GitError::Failed(why)) if why.contains("fatal")),
+            "{no:?}"
+        );
+        assert_eq!(
+            reads.last(&["ls-files", "-z", "--others"], 1024).unwrap(),
+            b"x y.txt\0"
+        );
+        let bad = over(&text).last(&["rev-parse", "--verify", "nope"], 1024);
+        assert!(
+            matches!(&bad, Err(GitError::Failed(why)) if why.contains("fatal")),
+            "{bad:?}"
+        );
+        let gone = format!("{text}{}not here", std::path::MAIN_SEPARATOR);
+        let gone = over(&gone).ask(&["status"]);
+        assert!(
+            matches!(&gone, Err(GitError::Failed(why)) if why.contains("not here")),
+            "{gone:?}"
+        );
+    }
+
+    /// The Windows scripts against a real Windows Remote, through the same
+    /// `ssh` argv the app builds. Reads only: nothing on the Remote changes.
+    /// `FOREMAN_GIT_DIR` is a repository there. `FOREMAN_GIT_IDENTITY` is a
+    /// private key file, for a key `ssh` does not offer by itself. Run by
+    /// hand:
+    /// `FOREMAN_GIT_TARGET=user@pc FOREMAN_GIT_DIR=C:\code\app cargo test
+    /// --target-dir target/agent git_history::git::tests::live_windows_reads
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_windows_reads() {
+        let target = std::env::var("FOREMAN_GIT_TARGET").expect("FOREMAN_GIT_TARGET");
+        let dir = std::env::var("FOREMAN_GIT_DIR").expect("FOREMAN_GIT_DIR");
+        let remotes = [Remote {
+            name: "box".into(),
+            target,
+            shell: RemoteShell::WindowsPowerShell,
+            base: String::new(),
+            dirs: Default::default(),
+        }];
+        let ssh = |argv: Vec<String>| {
+            let mut cmd = Command::new("ssh");
+            if let Ok(key) = std::env::var("FOREMAN_GIT_IDENTITY") {
+                cmd.args(["-i", &key, "-o", "IdentitiesOnly=yes"]);
+            }
+            cmd.args(argv);
+            piped(cmd)
+        };
+        let read = |dir: &str, args: &[&str]| {
+            ssh(ssh_argv(&remotes, "box", dir, args, Access::Read).unwrap())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+        // One read: git's bytes, NULs and all, and nothing on stderr.
+        let head = read(&dir, &["rev-parse", "HEAD"]);
+        assert!(head.status.success(), "{head:?}");
+        let head = text(&head.stdout);
+        assert_eq!(head.len(), 40, "{head}");
+        let log = read(&dir, &["log", "-1", "--format=%H%x00%s%x00"]);
+        assert!(log.stderr.is_empty(), "{log:?}");
+        let fields: Vec<&[u8]> = log.stdout.split(|&b| b == 0).collect();
+        assert_eq!(text(fields[0]), head);
+        assert_eq!(fields.len(), 3, "{log:?}");
+        // Every argument arrives as itself.
+        let odd = ["", "two words", "say \"hi\"", "trail\\", "é 日本", "a\nb"];
+        let mut args = vec!["rev-parse", "--sq-quote"];
+        args.extend(odd);
+        assert_eq!(
+            text(&read(&dir, &args).stdout),
+            "'' 'two words' 'say \"hi\"' 'trail\\' 'é 日本' 'a\nb'"
+        );
+        // Git's failure and a missing directory come back as themselves.
+        let bad = read(&dir, &["rev-parse", "--verify", "no-such-ref"]);
+        assert_eq!(bad.status.code(), Some(128), "{bad:?}");
+        assert!(text(&bad.stderr).contains("fatal"), "{bad:?}");
+        let gone = read(&format!(r"{dir}\not here"), &["status"]);
+        assert_eq!(gone.status.code(), Some(1), "{gone:?}");
+        assert!(text(&gone.stderr).contains("not here"), "{gone:?}");
+        // The framed probes, then the status Git Changes reads.
+        let probes: [&[&str]; 2] = [
+            &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+            &["rev-parse", "--is-inside-work-tree"],
+        ];
+        let last = ["status", "--porcelain=v2", "-z", "--branch"];
+        let every = probes.iter().flat_map(|p| p.iter()).chain(&last);
+        let argv = ssh_wrap(&remotes, "box", &dir, every, String::new, || {
+            ps_probed_script(&dir, &probes, &last)
+        })
+        .unwrap();
+        let out = ssh(argv).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (answers, status) = split_probes(out.stdout, 2).unwrap();
+        assert_eq!(answers, [None, Some("true".to_owned())]);
+        assert!(text(&status).contains("# branch.oid"), "{status:?}");
+        // The dialogue: several reads over one ssh.
+        let none: [&str; 0] = [];
+        let argv = ssh_wrap(&remotes, "box", &dir, &none, String::new, || {
+            ps_dialogue_script(&dir)
+        })
+        .unwrap();
+        let never = flag(false);
+        let mut reads = Reads::over_windows(ssh(argv), &never, Duration::from_secs(60));
+        assert_eq!(reads.ask(&["rev-parse", "HEAD"]), Ok(Some(head.clone())));
+        assert_eq!(
+            reads.ask(&["rev-parse", "--verify", "no-such-ref"]),
+            Ok(None)
+        );
+        assert_eq!(
+            reads.ask(&["rev-parse", "--sq-quote", "", "é 日本"]),
+            Ok(Some("'' 'é 日本'".to_owned()))
+        );
+        assert!(reads.check(&["rev-parse", "--git-dir"]).is_ok());
+        let log = reads.last(&["log", "-1", "--format=%H"], 1024).unwrap();
+        assert_eq!(text(&log), head);
+        // A directory that is not there ends the link with why, at once.
+        let gone = format!(r"{dir}\not here");
+        let argv = ssh_wrap(&remotes, "box", &gone, &none, String::new, || {
+            ps_dialogue_script(&gone)
+        })
+        .unwrap();
+        let asked = Instant::now();
+        let gone = Reads::over_windows(ssh(argv), &never, Duration::from_secs(60)).ask(&["status"]);
+        assert!(
+            matches!(&gone, Err(GitError::Failed(why)) if why.contains("not here")),
+            "{gone:?}"
+        );
+        assert!(
+            asked.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+
+    /// A stage and a commit on a real Windows Remote, as Git Changes sends
+    /// them: the path list on stdin, the message as an argument.
+    /// `FOREMAN_GIT_SCRATCH` is a folder there that must NOT exist: the
+    /// test makes it, works only inside it, and removes it. Run by hand, as
+    /// [`live_windows_reads`].
+    #[test]
+    #[ignore]
+    fn live_windows_writes() {
+        let target = std::env::var("FOREMAN_GIT_TARGET").expect("FOREMAN_GIT_TARGET");
+        let dir = std::env::var("FOREMAN_GIT_SCRATCH").expect("FOREMAN_GIT_SCRATCH");
+        let ssh = || {
+            let mut cmd = Command::new("ssh");
+            if let Ok(key) = std::env::var("FOREMAN_GIT_IDENTITY") {
+                cmd.args(["-i", &key, "-o", "IdentitiesOnly=yes"]);
+            }
+            cmd
+        };
+        let shell = |line: String| {
+            let out = ssh()
+                .args(["-T", "-o", "BatchMode=yes", "--", &target, &line])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{line}: {out:?}");
+        };
+        shell(format!(
+            "if exist \"{dir}\" (exit 1) else (mkdir \"{dir}\" && git -C \"{dir}\" init -q -b main \
+             && echo one> \"{dir}\\a b.txt\" && echo two> \"{dir}\\it's.txt\" && echo no> \"{dir}\\left.txt\")"
+        ));
+        let remotes = [Remote {
+            name: "box".into(),
+            target: target.clone(),
+            shell: RemoteShell::WindowsPowerShell,
+            base: String::new(),
+            dirs: Default::default(),
+        }];
+        let run = |args: &[&str], access, stdin: Option<&str>| {
+            let mut cmd = ssh();
+            cmd.args(ssh_argv(&remotes, "box", &dir, args, access).unwrap())
+                .stdin(if stdin.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                });
+            let mut child = piped(cmd).spawn().unwrap();
+            if let Some(text) = stdin {
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(text.as_bytes())
+                    .unwrap();
+            }
+            child.wait_with_output().unwrap()
+        };
+        let list = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+        let paths = "a b.txt\0it's.txt";
+        let message = "Subject with 'single' and \"double\"\n\nBody $HOME `x` %PATH% é\n";
+        let verdict = (|| {
+            let add = run(
+                &[&["--literal-pathspecs", "add"][..], &list].concat(),
+                Access::Write,
+                Some(paths),
+            );
+            if !add.status.success() {
+                return Err(format!("add: {add:?}"));
+            }
+            let commit = run(
+                &[
+                    &[
+                        "--literal-pathspecs",
+                        "-c",
+                        "user.name=Foreman Test",
+                        "-c",
+                        "user.email=test@example.test",
+                        "commit",
+                        "--no-gpg-sign",
+                        "-m",
+                        message,
+                        "--only",
+                    ][..],
+                    &list,
+                ]
+                .concat(),
+                Access::Write,
+                Some(paths),
+            );
+            if !commit.status.success() {
+                return Err(format!("commit: {commit:?}"));
+            }
+            let body = run(&["log", "-1", "--format=%B"], Access::Read, None);
+            let tree = run(
+                &["ls-tree", "-r", "-z", "--name-only", "HEAD"],
+                Access::Read,
+                None,
+            );
+            let left = run(&["status", "--porcelain", "-z"], Access::Read, None);
+            Ok((body.stdout, tree.stdout, left.stdout))
+        })();
+        shell(format!("rmdir /s /q \"{dir}\""));
+        let (body, tree, left) = verdict.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body).trim_end(),
+            message.trim_end()
+        );
+        assert_eq!(tree, b"a b.txt\0it's.txt\0");
+        assert_eq!(left, b"?? left.txt\0");
     }
 
     /// A stream lifts its link's deadline: the reads before it are bounded,

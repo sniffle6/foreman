@@ -837,8 +837,8 @@ pub struct HistoryView {
     pinned: bool,
     /// An agent on this Remote went idle: check the refs on the next show.
     due: bool,
-    /// Nothing can be read at this Site (no directory, a Windows Remote):
-    /// no ssh starts and there is no Retry.
+    /// Nothing can be read at this Site (a Remote with no directory): no
+    /// ssh starts and there is no Retry.
     stuck: bool,
     /// The stream's first page is on its way: the strip shows a spinner
     /// (Local only; a Remote keeps Refresh usable).
@@ -3719,8 +3719,9 @@ mod tests {
 
     /// On a Remote: one read per trigger (a Site change, becoming active,
     /// an agent there going idle, Retry), nothing per frame; a failure
-    /// stands alone with Retry; a Windows Remote or a Remote with no
-    /// directory starts nothing. Under test the seam refuses the network,
+    /// stands alone with Retry; a Windows Remote reads as a Posix one; a
+    /// Remote with no directory starts nothing. Under test the seam refuses
+    /// the network,
     /// so every read there fails as an unreachable Remote would.
     #[test]
     fn a_remote_history_reads_only_on_its_triggers_and_shows_failures_alone() {
@@ -3787,19 +3788,17 @@ mod tests {
         show(&mut view, true);
         assert_eq!(view.generation, reads + 2, "an idle agent there reads it");
         settle(&mut view);
-        // A Windows Remote: one line, no stream, no Retry.
+        // A Windows Remote reads as any Remote does.
+        let reads = view.generation;
         view.follow(Site::Remote {
             remote: "winbox".into(),
-            dir: "~/app".into(),
+            dir: r"C:\app".into(),
         });
         show(&mut view, true);
-        assert!(view.stream.is_none() && view.stuck);
-        assert_eq!(view.error.as_deref(), Some(changes::WINDOWS_REMOTE));
-        // Refocus there starts nothing either.
-        let reads = view.generation;
-        show(&mut view, false);
-        show(&mut view, true);
-        assert_eq!(view.generation, reads);
+        settle(&mut view);
+        assert!(!view.stuck);
+        assert_eq!(view.generation, reads + 1, "a Windows Remote is read");
+        assert_eq!(view.error.as_deref(), Some(crate::remote_probe::UNDER_TEST));
         // A Remote Session with no directory to name.
         view.follow(on_box(""));
         show(&mut view, true);

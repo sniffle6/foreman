@@ -31,6 +31,10 @@ const DRAFT_PATHS: usize = 500;
 /// `git diff` takes no pathspec on stdin, so they ride the ssh command
 /// line, and this leaves room under its cap.
 const REMOTE_DRAFT_BYTES: usize = 16 * 1024;
+/// The same budget on a Windows Remote, whose line is capped at
+/// `remote::WINDOWS_LINE_CAP` (its login shell, cmd, takes 8,191
+/// characters), the script in it as base64 of UTF-16.
+const WINDOWS_DRAFT_BYTES: usize = 1024;
 /// The notice shows at most this many lines, then scrolls.
 const NOTICE_LINES: f32 = 5.0;
 /// The push slot's spinner text and its Cancel hint.
@@ -396,18 +400,28 @@ fn ignore(cwd: &Path, paths: &[String]) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// The bytes of checked paths a draft's diff may name at `site`: no limit
+/// on this PC (`None`), else the Remote's budget by its shell.
+fn draft_room(site: &Site) -> Option<usize> {
+    match site {
+        Site::Local(_) => None,
+        Site::Remote { .. } if git::on_windows(site) => Some(WINDOWS_DRAFT_BYTES),
+        Site::Remote { .. } => Some(REMOTE_DRAFT_BYTES),
+    }
+}
+
 /// The paths a draft's diff names, or `None` for the whole diff: too many
-/// to name, or on a Remote too long for its command line.
-fn named<'a>(site: &Site, paths: Option<&'a [String]>) -> Option<&'a [String]> {
-    // What each costs in the script: quoted (a `'` is four bytes) and a space.
+/// to name, or past `room` ([`draft_room`]), too long for a Remote's
+/// command line.
+fn named(room: Option<usize>, paths: Option<&[String]>) -> Option<&[String]> {
+    // What each costs in the script, at most: quoted for a Posix Remote (a
+    // `'` is four bytes there, two on a Windows one) and a separator.
     let bytes = |p: &[String]| {
         p.iter()
             .map(|p| crate::remote::sh_quote(p).len() + 1)
             .sum::<usize>()
     };
-    paths.filter(|p| {
-        p.len() <= DRAFT_PATHS && (matches!(site, Site::Local(_)) || bytes(p) <= REMOTE_DRAFT_BYTES)
-    })
+    paths.filter(|p| p.len() <= DRAFT_PATHS && room.is_none_or(|room| bytes(p) <= room))
 }
 
 /// One of a draft's diffs: against `base`, with `extra`, over `paths`.
@@ -433,7 +447,7 @@ fn draft_prompt(
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let read = |args: &[&str], cap| git::output(site, args, cancel, cap, READ_TIMEOUT);
-    let paths = named(site, paths);
+    let paths = named(draft_room(site), paths);
     let born = read(&["rev-parse", "--verify", "-q", "HEAD"], 4096).is_ok();
     // Before the first commit there is no HEAD: staged adds, then
     // intent-to-add files (which only the index-to-worktree diff shows).
@@ -1908,27 +1922,28 @@ mod tests {
     /// names still fits, with a long target and directory.
     #[test]
     fn a_remote_draft_names_its_paths_only_while_they_fit() {
-        let local = Site::Local(PathBuf::from(r"C:\app"));
+        use crate::remote::RemoteShell::{Posix, Pwsh, WindowsPowerShell};
+        let posix = Some(REMOTE_DRAFT_BYTES);
         let few = strings(&["a.rs", "b.rs"]);
-        assert_eq!(named(&on_box(), Some(&few)), Some(&few[..]));
-        assert_eq!(named(&on_box(), None), None);
+        assert_eq!(named(posix, Some(&few)), Some(&few[..]));
+        assert_eq!(named(posix, None), None);
         let many: Vec<String> = (0..DRAFT_PATHS + 1).map(|i| format!("{i}.rs")).collect();
-        assert_eq!(named(&local, Some(&many)), None);
+        assert_eq!(named(None, Some(&many)), None);
         // Paths of 100 bytes, as many as the budget takes, then one more.
         let path = |i: usize| format!("{i:0>100}");
         let fit = REMOTE_DRAFT_BYTES / 103;
         let most: Vec<String> = (0..fit).map(path).collect();
         let over: Vec<String> = (0..=fit).map(path).collect();
         assert!(fit < DRAFT_PATHS);
-        assert_eq!(named(&on_box(), Some(&most)), Some(&most[..]));
-        assert_eq!(named(&on_box(), Some(&over)), None);
-        assert_eq!(named(&local, Some(&over)), Some(&over[..]));
+        assert_eq!(named(posix, Some(&most)), Some(&most[..]));
+        assert_eq!(named(posix, Some(&over)), None);
+        assert_eq!(named(None, Some(&over)), Some(&over[..]));
         // The longest diff a draft sends, at the budget, still goes.
         let target = format!("{}@{}", "u".repeat(32), "h".repeat(223));
         let dir = format!("~/{}", "d".repeat(1024));
         for base in [&["HEAD"][..], &["--cached"], &[]] {
             let args = diff_args(base, &["--stat=200"], Some(&most));
-            assert!(git::sendable(&target, &dir, &args), "{base:?}");
+            assert!(git::sendable(Posix, &target, &dir, &args), "{base:?}");
         }
         // Quote-heavy names cost four bytes a quote once quoted: as many as
         // a raw count would take are past the budget, and the most the
@@ -1937,8 +1952,9 @@ mod tests {
             (0..n).map(|i| format!("{i}{}", "'".repeat(100))).collect()
         };
         let raw_fit = REMOTE_DRAFT_BYTES / 106;
-        assert_eq!(named(&on_box(), Some(&quotes(raw_fit))), None);
+        assert_eq!(named(posix, Some(&quotes(raw_fit))), None);
         assert!(!git::sendable(
+            Posix,
             &target,
             &dir,
             &diff_args(&["HEAD"], &["--stat=200"], Some(&quotes(raw_fit)))
@@ -1946,11 +1962,37 @@ mod tests {
         let most = (1..raw_fit)
             .rev()
             .map(quotes)
-            .find(|q| named(&on_box(), Some(q)).is_some())
+            .find(|q| named(posix, Some(q)).is_some())
             .unwrap();
         for base in [&["HEAD"][..], &["--cached"], &[]] {
             let args = diff_args(base, &["--stat=200"], Some(&most));
-            assert!(git::sendable(&target, &dir, &args), "{base:?}");
+            assert!(git::sendable(Posix, &target, &dir, &args), "{base:?}");
+        }
+        // A Windows Remote's line is far shorter (its login shell caps it),
+        // so its budget is too: the most it names still goes, in a long
+        // directory, and what a Posix Remote takes would not.
+        let windows = Some(WINDOWS_DRAFT_BYTES);
+        let fit = WINDOWS_DRAFT_BYTES / 103;
+        let most: Vec<String> = (0..fit).map(path).collect();
+        let over: Vec<String> = (0..=fit).map(path).collect();
+        assert_eq!(named(windows, Some(&most)), Some(&most[..]));
+        assert_eq!(named(windows, Some(&over)), None);
+        let dir = format!(r"C:\{}", "d".repeat(260));
+        let quoted = (1..WINDOWS_DRAFT_BYTES / 106)
+            .rev()
+            .map(quotes)
+            .find(|q| named(windows, Some(q)).is_some())
+            .unwrap();
+        let posix_most: Vec<String> = (0..REMOTE_DRAFT_BYTES / 103).map(path).collect();
+        for shell in [WindowsPowerShell, Pwsh] {
+            for base in [&["HEAD"][..], &["--cached"], &[]] {
+                for paths in [&most, &quoted] {
+                    let args = diff_args(base, &["--stat=200"], Some(paths));
+                    assert!(git::sendable(shell, &target, &dir, &args), "{base:?}");
+                }
+            }
+            let args = diff_args(&["HEAD"], &[], Some(&posix_most));
+            assert!(!git::sendable(shell, &target, &dir, &args));
         }
     }
 

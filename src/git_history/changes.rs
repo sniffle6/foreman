@@ -574,20 +574,13 @@ struct Kept {
     seen: Option<u64>,
 }
 
-pub(super) const WINDOWS_REMOTE: &str = "Git windows do not work on a Windows Remote yet.";
-
 /// Why nothing can be read at `site`, known without starting an ssh: a
-/// Windows Remote, or a Remote with no directory. Both Git windows show it
-/// with no Retry.
+/// Remote with no directory. Both Git windows show it with no Retry.
 pub(super) fn unreadable(site: &git::Site, remotes: &[crate::remote::Remote]) -> Option<String> {
     let git::Site::Remote { remote, dir } = site else {
         return None;
     };
-    match crate::remote::find(remotes, remote) {
-        _ if dir.is_empty() => Some(no_directory(remote, remotes)),
-        Ok(r) if r.shell != crate::remote::RemoteShell::Posix => Some(WINDOWS_REMOTE.to_owned()),
-        _ => None,
-    }
+    dir.is_empty().then(|| no_directory(remote, remotes))
 }
 
 /// This PC's directory while `site` is Local.
@@ -2079,7 +2072,7 @@ mod tests {
 
     /// On a Remote: one read per trigger (becoming active, an agent there
     /// going idle), nothing per frame; a failure replaces the list; a
-    /// Windows Remote starts nothing. Under test the seam refuses the
+    /// Windows Remote reads as a Posix one. Under test the seam refuses the
     /// network, so every read there fails as an unreachable Remote would.
     #[test]
     fn a_remote_reads_only_on_its_triggers_and_shows_failures_alone() {
@@ -2123,14 +2116,18 @@ mod tests {
         frame(&ctx, &mut view, true, vec![]);
         assert!(view.request.is_some(), "an idle agent there reads it");
         settle(&ctx, &mut view, true);
-        // A Windows Remote: no read, one line, no Retry.
+        // A Windows Remote reads as any Remote does.
         view.follow(git::Site::Remote {
             remote: "winbox".into(),
-            dir: "~/app".into(),
+            dir: r"C:\app".into(),
         });
         frame(&ctx, &mut view, true, vec![]);
-        assert!(view.request.is_none() && view.stuck);
-        assert_eq!(failed(&view), WINDOWS_REMOTE);
+        assert!(
+            view.request.is_some() && !view.stuck,
+            "a Windows Remote is read"
+        );
+        settle(&ctx, &mut view, true);
+        assert_eq!(failed(&view), crate::remote_probe::UNDER_TEST);
         // Back to Local reads its list again, watch and all.
         view.follow(git::Site::Local(repo.path().to_path_buf()));
         frame(&ctx, &mut view, true, vec![]);
