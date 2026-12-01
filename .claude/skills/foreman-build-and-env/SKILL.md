@@ -187,6 +187,13 @@ inventory lives in **foreman-config-and-flags**.
   (exit 101). Use the filter form above, or `cargo test --bin foreman <filter>`.
   CLAUDE.md carried this bad form until 2026-08-24 and seeded copies of it
   across the repo; fixed at the same time.
+- **A test binary must never be GUI-subsystem.** `src/main.rs` makes release
+  builds GUI-subsystem (no console) and excludes test builds with
+  `not(test)`. Drop that guard and `cargo test --release` gives every console
+  program a test starts (git, a shell) its own visible console, which Windows
+  hands to Windows Terminal: one window per spawn, hundreds in a run.
+  Incident 2026-11-30. Check a binary without running it: the PE subsystem
+  field is 2 for GUI, 3 for console.
 - **Never build an exported copy of the tree in a shared target dir.** Build
   a `git archive` / `git checkout-index` export (say, to test one commit
   alone) with `--target-dir target/agent`, and cargo treats it and the real
