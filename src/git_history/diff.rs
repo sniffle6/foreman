@@ -43,6 +43,9 @@ pub(super) struct Cell {
     /// The changed pieces, left to right, `Modified` rows only. In columns
     /// (chars), not bytes, so painting never counts a long line.
     pub(super) hot: Vec<Range<usize>>,
+    /// Colour runs, left to right, also in columns. Empty until
+    /// `syntax::colour` fills it, and for a language it does not know.
+    pub(super) syntax: Vec<super::syntax::Run>,
     /// Char count (= columns) of `text`. Equal to `text.len()` iff ASCII.
     pub(super) chars: usize,
     pub(super) no_eol: bool,
@@ -241,6 +244,7 @@ impl Builder {
             line,
             text,
             hot: Vec::new(),
+            syntax: Vec::new(),
             chars: cols,
             no_eol: false,
         }

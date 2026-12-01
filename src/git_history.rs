@@ -10,6 +10,7 @@ mod git;
 mod push;
 mod scope;
 mod strip;
+mod syntax;
 mod toolbar;
 pub(crate) mod watch;
 pub use changes::ChangesView;

@@ -3,6 +3,7 @@
 use super::diff::{self, Block, Diff, Doc, Kind, Notice, Row, Side};
 use super::file_tree::display_path;
 use super::git;
+use super::syntax::{self, Tok};
 use eframe::egui;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -192,14 +193,24 @@ impl DiffTarget {
     }
 }
 
-/// Worker-only: run the diff read at `site` and parse it. One git command,
-/// so one ssh on a Remote, except a blob pair: its ids then its diff go over
-/// one [`git::Reads`] link.
+/// Worker-only: read and parse the diff, then colour its code.
 pub(super) fn load(
     site: &git::Site,
     target: &DiffTarget,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Diff, String> {
+    let mut diff = read(site, target, cancel)?;
+    if let Diff::Doc(doc) = &mut diff {
+        let old = target.old_path.as_deref().unwrap_or(&target.path);
+        syntax::colour(doc, old, &target.path, cancel);
+    }
+    Ok(diff)
+}
+
+/// Run the diff read at `site` and parse it. One git command, so one ssh on
+/// a Remote, except a blob pair: its ids then its diff go over one
+/// [`git::Reads`] link.
+fn read(site: &git::Site, target: &DiffTarget, cancel: &Arc<AtomicBool>) -> Result<Diff, String> {
     // A new file has no HEAD side (and before the first commit, no HEAD).
     if target.stage == Stage::Untracked || (target.stage == Stage::Local && target.status == 'A') {
         return untracked(site, &target.path, cancel);
@@ -462,6 +473,48 @@ fn visible_cell(cell: &diff::Cell, skip: usize, take: usize) -> Range<usize> {
     visible(&cell.text, skip, take)
 }
 
+/// The visible bytes `vis` of `cell` (starting at column `skip`) cut into
+/// pieces of one colour, left to right; `None` is plain text. Looks only at
+/// the runs and chars in view, never the whole line.
+fn spans(
+    cell: &diff::Cell,
+    vis: Range<usize>,
+    skip: usize,
+    mut piece: impl FnMut(Range<usize>, Option<Tok>),
+) {
+    let ascii = cell.chars == cell.text.len();
+    // (byte, column) reached so far; columns only ever move right.
+    let mut at = (vis.start, skip);
+    let mut byte_of = |col: usize| {
+        if ascii {
+            return col.min(vis.end);
+        }
+        let rest = &cell.text[at.0..vis.end];
+        let step = rest.char_indices().nth(col - at.1);
+        at = (step.map_or(vis.end, |(i, _)| at.0 + i), col);
+        at.0
+    };
+    let mut done = vis.start;
+    let first = cell.syntax.partition_point(|r| r.cols.end as usize <= skip);
+    for run in &cell.syntax[first..] {
+        if done >= vis.end {
+            break;
+        }
+        let start = byte_of((run.cols.start as usize).max(skip));
+        let end = byte_of(run.cols.end as usize);
+        if done < start {
+            piece(done..start, None);
+        }
+        if start < end {
+            piece(start..end, Some(run.tok));
+        }
+        done = end;
+    }
+    if done < vis.end {
+        piece(done..vis.end, None);
+    }
+}
+
 impl DiffView {
     pub fn new() -> Self {
         Self {
@@ -707,6 +760,21 @@ const MODIFIED: egui::Color32 = egui::Color32::from_rgb(92, 156, 245);
 /// How strongly a changed row, and the changed run inside it, take the colour.
 const BAND: f32 = 0.22;
 const HOT: f32 = 0.45;
+
+/// Code colours come from the theme's terminal palette, so they follow the
+/// theme with no tokens of their own. No red: on a diff that reads as removed.
+fn tok_color(tok: Tok, th: &crate::theme::Theme) -> egui::Color32 {
+    match tok {
+        Tok::Keyword => th.palette[13],
+        Tok::Str => th.palette[10],
+        Tok::Comment => th.dim,
+        Tok::Constant => th.palette[11],
+        Tok::Type => th.palette[14],
+        Tok::Function => th.palette[12],
+        Tok::Property => th.palette[6],
+        Tok::Plain => th.text,
+    }
+}
 
 fn kind_color(kind: Kind) -> egui::Color32 {
     match kind {
@@ -1109,7 +1177,10 @@ fn paint_line(
     let x0 = text_rect.left() - hx;
     // Char offsets come from the parser: no per-frame scan of the line.
     let col_x = |chars: usize| x0 + chars as f32 * cols.char_w;
-    for (t, hot) in tint.iter().flat_map(|t| cell.hot.iter().map(move |h| (t, h))) {
+    for (t, hot) in tint
+        .iter()
+        .flat_map(|t| cell.hot.iter().map(move |h| (t, h)))
+    {
         tp.rect_filled(
             egui::Rect::from_x_y_ranges(col_x(hot.start)..=col_x(hot.end), r.y_range()),
             0.0,
@@ -1119,13 +1190,28 @@ fn paint_line(
     let skip = (hx / cols.char_w) as usize;
     let take = (side_w / cols.char_w) as usize + 2;
     let vis = visible_cell(cell, skip, take);
-    tp.text(
-        egui::pos2(x0 + skip as f32 * cols.char_w, r.center().y),
-        egui::Align2::LEFT_CENTER,
-        &cell.text[vis],
-        font.clone(),
-        th.text,
-    );
+    let left = x0 + skip as f32 * cols.char_w;
+    if cell.syntax.is_empty() {
+        tp.text(
+            egui::pos2(left, r.center().y),
+            egui::Align2::LEFT_CENTER,
+            &cell.text[vis],
+            font.clone(),
+            th.text,
+        );
+    } else {
+        // One galley per line, cached by egui on the job's hash like the
+        // plain text above.
+        let mut job = egui::text::LayoutJob::default();
+        spans(cell, vis, skip, |bytes, tok| {
+            let color = tok.map_or(th.text, |t| tok_color(t, th));
+            let format = egui::TextFormat::simple(font.clone(), color);
+            job.append(&cell.text[bytes], 0.0, format);
+        });
+        let galley = tp.layout_job(job);
+        let top = r.center().y - galley.size().y / 2.0;
+        tp.galley(egui::pos2(left, top), galley, th.text);
+    }
     if cell.no_eol && !same_no_eol {
         tp.text(
             egui::pos2(col_x(cell.chars) + cols.char_w, r.center().y),
@@ -1708,6 +1794,7 @@ mod tests {
             line: 1,
             text: text.into(),
             hot: Vec::new(),
+            syntax: Vec::new(),
             chars: text.chars().count(),
             no_eol: false,
         };
@@ -1907,6 +1994,102 @@ mod tests {
         let base = rows_at(crate::config::DEFAULT_FONT_SIZE);
         let zoomed = rows_at(crate::config::DEFAULT_FONT_SIZE * 2.0);
         assert!(zoomed * 2 <= base + 2, "base {base}, zoomed {zoomed}");
+    }
+
+    #[test]
+    fn spans_cut_the_visible_part_of_a_line_into_colour_pieces() {
+        use Tok::*;
+        let cell = |text: &str, runs: &[(Range<u32>, Tok)]| diff::Cell {
+            line: 1,
+            text: text.into(),
+            hot: Vec::new(),
+            syntax: runs
+                .iter()
+                .map(|(cols, tok)| syntax::Run {
+                    cols: cols.clone(),
+                    tok: *tok,
+                })
+                .collect(),
+            chars: text.chars().count(),
+            no_eol: false,
+        };
+        let cut = |c: &diff::Cell, skip: usize, take: usize| {
+            let mut out = Vec::new();
+            spans(c, visible_cell(c, skip, take), skip, |bytes, tok| {
+                out.push((c.text[bytes].to_owned(), tok))
+            });
+            out
+        };
+        let p = |text: &str, tok: Option<Tok>| (text.to_owned(), tok);
+        let ascii = cell("let a = 1;", &[(0..3, Keyword), (8..9, Constant)]);
+        assert_eq!(
+            cut(&ascii, 0, 100),
+            [
+                p("let", Some(Keyword)),
+                p(" a = ", None),
+                p("1", Some(Constant)),
+                p(";", None)
+            ]
+        );
+        // Scrolled sideways: a run is cut at the left edge and at the right.
+        assert_eq!(cut(&ascii, 2, 4), [p("t", Some(Keyword)), p(" a ", None)]);
+        assert_eq!(cut(&ascii, 8, 1), [p("1", Some(Constant))]);
+        assert!(cut(&ascii, 50, 10).is_empty());
+        // Columns are chars: `é` is two bytes and one column.
+        let wide = cell(
+            "let café = \"é\"; // x",
+            &[(0..3, Keyword), (11..14, Str), (16..20, Comment)],
+        );
+        assert_eq!(
+            cut(&wide, 0, 100),
+            [
+                p("let", Some(Keyword)),
+                p(" café = ", None),
+                p("\"é\"", Some(Str)),
+                p("; ", None),
+                p("// x", Some(Comment))
+            ]
+        );
+        assert_eq!(cut(&wide, 5, 8), [p("afé = ", None), p("\"é", Some(Str))]);
+        assert_eq!(cut(&wide, 12, 3), [p("é\"", Some(Str)), p(";", None)]);
+    }
+
+    #[test]
+    fn coloured_lines_paint_at_about_the_cost_of_plain_ones() {
+        let n = 20_000;
+        let mut s = format!("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,{n} +1,{n} @@\n");
+        for i in 1..=n {
+            let line = format!("    let value_{i} = compute(i, \"text {i}\", 42); // note {i}\n");
+            if i == 100 {
+                s += &format!("-{line}+{}", line.replace("42", "43"));
+            } else {
+                s += &format!(" {line}");
+            }
+        }
+        let build = |path: &str| {
+            let Diff::Doc(mut doc) = diff::parse(s.as_bytes()).unwrap() else {
+                panic!("not a doc")
+            };
+            syntax::colour(&mut doc, path, path, &flag());
+            doc
+        };
+        // A page down every frame: no line's layout is reused from the last.
+        let frames = |doc: diff::Doc| {
+            let ctx = egui::Context::default();
+            let mut view = loaded(doc);
+            run(&ctx, &mut view, vec![]);
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                run(&ctx, &mut view, key(egui::Key::PageDown, false));
+            }
+            (start.elapsed(), view.drawn[0].clone())
+        };
+        let coloured = build("f.rs");
+        assert!(coloured.rows[5].new.as_ref().unwrap().syntax.len() >= 4);
+        let (plain_time, plain_drawn) = frames(build("f.txt"));
+        let (colour_time, colour_drawn) = frames(coloured);
+        assert_eq!(plain_drawn, colour_drawn);
+        eprintln!("200 paged frames: plain {plain_time:?}, coloured {colour_time:?}");
     }
 
     #[test]
