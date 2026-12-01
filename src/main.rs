@@ -3,7 +3,10 @@
 // console-subsystem so eprintln/panic output lands somewhere during
 // development. Shells reach the CLI through the console-subsystem foreman.com
 // shim (src/bin/foreman-cli.rs), which PowerShell and cmd waits on.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Never the test binary: with no console of its own, every console program a
+// test starts (git, a shell) opens a visible window. `cargo test --release`
+// opened hundreds.
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod agent_command;
 mod agent_hooks;
