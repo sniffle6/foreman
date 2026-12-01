@@ -1109,7 +1109,7 @@ fn paint_line(
     let x0 = text_rect.left() - hx;
     // Char offsets come from the parser: no per-frame scan of the line.
     let col_x = |chars: usize| x0 + chars as f32 * cols.char_w;
-    if let (Some(t), Some(hot)) = (tint, &cell.hot_chars) {
+    for (t, hot) in tint.iter().flat_map(|t| cell.hot.iter().map(move |h| (t, h))) {
         tp.rect_filled(
             egui::Rect::from_x_y_ranges(col_x(hot.start)..=col_x(hot.end), r.y_range()),
             0.0,
@@ -1245,7 +1245,7 @@ mod tests {
         let row = &m.rows[9];
         assert_eq!(row.kind, diff::Kind::Modified);
         let new = row.new.as_ref().unwrap();
-        assert_eq!(&new.text[new.hot.clone().unwrap()], "ten");
+        assert_eq!(new.marked(), ["ten"]);
 
         let d = doc(load(dir, &target(dir, 'D', None, "d.txt"), &flag()));
         assert_eq!(d.rows[0].kind, diff::Kind::Removed);
@@ -1707,8 +1707,7 @@ mod tests {
         let cell = |text: &str| diff::Cell {
             line: 1,
             text: text.into(),
-            hot: None,
-            hot_chars: None,
+            hot: Vec::new(),
             chars: text.chars().count(),
             no_eol: false,
         };

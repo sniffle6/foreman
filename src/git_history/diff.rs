@@ -40,10 +40,9 @@ pub(super) struct Cell {
     pub(super) line: u32,
     /// Display text: lossy UTF-8, trailing `\r` stripped, tabs expanded.
     pub(super) text: String,
-    /// Byte range (char-aligned) of the differing middle, `Modified` rows only.
-    pub(super) hot: Option<Range<usize>>,
-    /// `hot` in chars (= columns), so painting never counts a long line.
-    pub(super) hot_chars: Option<Range<usize>>,
+    /// The changed pieces, left to right, `Modified` rows only. In columns
+    /// (chars), not bytes, so painting never counts a long line.
+    pub(super) hot: Vec<Range<usize>>,
     /// Char count (= columns) of `text`. Equal to `text.len()` iff ASCII.
     pub(super) chars: usize,
     pub(super) no_eol: bool,
@@ -58,6 +57,14 @@ pub(super) struct Row {
     pub(super) kind: Kind,
     pub(super) old: Option<Cell>,
     pub(super) new: Option<Cell>,
+}
+#[cfg(test)]
+impl Cell {
+    /// The text under each mark.
+    pub(super) fn marked(&self) -> Vec<String> {
+        let cut = |r: &Range<usize>| self.text.chars().skip(r.start).take(r.len()).collect();
+        self.hot.iter().map(cut).collect()
+    }
 }
 impl Row {
     pub(super) fn cell(&self, side: Side) -> Option<&Cell> {
@@ -233,8 +240,7 @@ impl Builder {
         Cell {
             line,
             text,
-            hot: None,
-            hot_chars: None,
+            hot: Vec::new(),
             chars: cols,
             no_eol: false,
         }
@@ -282,8 +288,8 @@ impl Builder {
     }
     /// Turn the pending run of removed and added lines into one block: one
     /// kind for every row in it, so it reads as "this changed" at a glance.
-    /// `align` only decides which two lines a changed middle is marked
-    /// between; a line with no match gets the band and no middle.
+    /// `align` only decides which two lines the changed pieces are marked
+    /// between; a line with no match gets the band and no marks.
     fn flush(&mut self) {
         if self.removed.is_empty() && self.added.is_empty() {
             return;
@@ -291,7 +297,7 @@ impl Builder {
         let mut removed = std::mem::take(&mut self.removed);
         let mut added = std::mem::take(&mut self.added);
         for (i, j) in align(&removed, &added) {
-            trim(&mut removed[i], &mut added[j]);
+            mark(&mut removed[i], &mut added[j]);
         }
         let kind = match (removed.is_empty(), added.is_empty()) {
             (false, false) => Kind::Modified,
@@ -454,26 +460,149 @@ fn display(raw: &[u8]) -> (String, usize) {
     (out, col)
 }
 
-/// Mark the differing middle of a paired line, excluding the common
-/// char-aligned prefix and suffix. An empty middle stays `None`.
+/// Past either, a pair gets `trim`'s single mark instead. The byte cap keeps
+/// a minified line from being split into pieces at all; the cell cap bounds
+/// the table in `mark`, which is old × new pieces of the differing middle.
+const MARK_MAX_BYTES: usize = 4096;
+const MARK_MAX_CELLS: usize = 4096;
+/// Two marks this few columns apart, with no unchanged word between them,
+/// are drawn as one: `a.b` -> `c.d` is one change to the eye, not two.
+const MARK_JOIN_COLS: usize = 3;
+
+/// One unit of the word diff: a word (letters, digits, `_`) or one other
+/// char. Whitespace is no piece, so a change in spacing alone marks nothing.
+struct Piece<'a> {
+    text: &'a str,
+    cols: Range<usize>,
+    word: bool,
+}
+
+fn pieces(text: &str) -> Vec<Piece<'_>> {
+    let mut out: Vec<Piece> = Vec::new();
+    // (byte, col) where the word being read began.
+    let mut open: Option<(usize, usize)> = None;
+    let mut col = 0;
+    for (byte, ch) in text.char_indices() {
+        let in_word = ch.is_alphanumeric() || ch == '_';
+        if in_word {
+            open.get_or_insert((byte, col));
+        } else if let Some((b, c)) = open.take() {
+            out.push(Piece {
+                text: &text[b..byte],
+                cols: c..col,
+                word: true,
+            });
+        }
+        if !in_word && !ch.is_whitespace() {
+            out.push(Piece {
+                text: &text[byte..byte + ch.len_utf8()],
+                cols: col..col + 1,
+                word: false,
+            });
+        }
+        col += 1;
+    }
+    if let Some((b, c)) = open {
+        out.push(Piece {
+            text: &text[b..],
+            cols: c..col,
+            word: true,
+        });
+    }
+    out
+}
+
+/// Mark each changed piece of a paired line: the pieces of one side that are
+/// not in the longest run of pieces both sides share, in order.
+fn mark(old: &mut Cell, new: &mut Cell) {
+    if old.text.len().max(new.text.len()) > MARK_MAX_BYTES {
+        return trim(old, new);
+    }
+    let (a, b) = (pieces(&old.text), pieces(&new.text));
+    // Shared ends cost one pass; only the middle between them is tabled.
+    let same = |(x, y): &(&Piece, &Piece)| x.text == y.text;
+    let prefix = a.iter().zip(&b).take_while(same).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(same)
+        .count();
+    let (a, b) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+    let (n, m) = (a.len(), b.len());
+    if n * m > MARK_MAX_CELLS {
+        return trim(old, new);
+    }
+    // shared[i][j]: most pieces a[i..] and b[j..] have in common, in order.
+    let w = m + 1;
+    let mut shared = vec![0u16; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            shared[i * w + j] = if a[i].text == b[j].text {
+                shared[(i + 1) * w + j + 1] + 1
+            } else {
+                shared[(i + 1) * w + j].max(shared[i * w + j + 1])
+            };
+        }
+    }
+    let (mut kept_a, mut kept_b) = (vec![false; n], vec![false; m]);
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i].text == b[j].text {
+            (kept_a[i], kept_b[j]) = (true, true);
+            (i, j) = (i + 1, j + 1);
+        } else if shared[(i + 1) * w + j] >= shared[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let (old_hot, new_hot) = (marks(a, &kept_a), marks(b, &kept_b));
+    old.hot = old_hot;
+    new.hot = new_hot;
+}
+
+/// The column ranges of the pieces not `kept`, near neighbours joined.
+fn marks(pieces: &[Piece], kept: &[bool]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    // No unchanged word since the last mark.
+    let mut joinable = true;
+    for (p, &kept) in pieces.iter().zip(kept) {
+        if kept {
+            joinable &= !p.word;
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if joinable && p.cols.start - last.end <= MARK_JOIN_COLS => {
+                last.end = p.cols.end
+            }
+            _ => out.push(p.cols.clone()),
+        }
+        joinable = true;
+    }
+    out
+}
+
+/// The fallback for a pair too long for `mark`: one mark over everything
+/// between the two lines' common start and end. An empty middle marks nothing.
 fn trim(old: &mut Cell, new: &mut Cell) {
     let (a, b) = (old.text.as_str(), new.text.as_str());
-    // (bytes, chars) of the common prefix and suffix.
-    let common = |pairs: &mut dyn Iterator<Item = (char, char)>| {
-        pairs
-            .take_while(|(x, y)| x == y)
-            .fold((0, 0), |(bytes, chars), (x, _)| {
-                (bytes + x.len_utf8(), chars + 1)
-            })
-    };
-    let (prefix, prefix_chars) = common(&mut a.chars().zip(b.chars()));
-    let (suffix, suffix_chars) =
-        common(&mut a[prefix..].chars().rev().zip(b[prefix..].chars().rev()));
-    let span = |start: usize, end: usize| (start < end).then_some(start..end);
-    old.hot = span(prefix, a.len() - suffix);
-    new.hot = span(prefix, b.len() - suffix);
-    old.hot_chars = span(prefix_chars, old.chars - suffix_chars);
-    new.hot_chars = span(prefix_chars, new.chars - suffix_chars);
+    let same = |(x, y): &(char, char)| x == y;
+    let prefix = a.chars().zip(b.chars()).take_while(same).count();
+    let suffix = a
+        .chars()
+        .rev()
+        .zip(b.chars().rev())
+        .take_while(same)
+        .count()
+        .min(old.chars.min(new.chars) - prefix);
+    for cell in [old, new] {
+        let end = cell.chars - suffix;
+        cell.hot.clear();
+        if prefix < end {
+            cell.hot.push(prefix..end);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -557,9 +686,8 @@ mod tests {
         );
     }
 
-    fn hot(c: &Option<Cell>) -> Option<&str> {
-        let c = c.as_ref().unwrap();
-        c.hot.clone().map(|h| &c.text[h])
+    fn hot(c: &Option<Cell>) -> Vec<String> {
+        c.as_ref().unwrap().marked()
     }
 
     #[test]
@@ -580,24 +708,24 @@ mod tests {
                 new: 1..4,
             }]
         );
-        assert_eq!(hot(&d.rows[1].old), Some("num"));
-        assert_eq!(hot(&d.rows[1].new), None);
-        assert_eq!(hot(&d.rows[2].new), None);
-        assert_eq!(hot(&d.rows[3].new), Some("text"));
+        assert_eq!(hot(&d.rows[1].old), ["old_num"]);
+        assert!(hot(&d.rows[1].new).is_empty());
+        assert!(hot(&d.rows[2].new).is_empty());
+        assert_eq!(hot(&d.rows[3].new), ["old_text"]);
 
         // A line inserted in the middle does not shift the matches after it.
         let d = doc(&format!(
             "{HEAD}@@ -1,3 +1,4 @@\n-alpha(1);\n-beta(2);\n-gamma(3);\n+alpha(10);\n+something else entirely\n+beta(20);\n+gamma(30);\n"
         ));
         assert_eq!(d.blocks.len(), 1);
-        assert_eq!(hot(&d.rows[1].new), None);
-        assert_eq!(hot(&d.rows[2].new), Some("0"));
-        assert_eq!(hot(&d.rows[3].new), Some("0"));
+        assert!(hot(&d.rows[1].new).is_empty());
+        assert_eq!(hot(&d.rows[2].new), ["20"]);
+        assert_eq!(hot(&d.rows[3].new), ["30"]);
 
-        // Unrelated lines share a row but claim no changed middle.
+        // Unrelated lines share a row but claim no marks.
         let d = doc(&format!("{HEAD}@@ -1 +1 @@\n-apple\n+zebra\n"));
         assert_eq!(kinds(&d), [Modified]);
-        assert_eq!((hot(&d.rows[0].old), hot(&d.rows[0].new)), (None, None));
+        assert!(hot(&d.rows[0].old).is_empty() && hot(&d.rows[0].new).is_empty());
     }
 
     #[test]
@@ -613,8 +741,7 @@ mod tests {
         assert_eq!(d.blocks.len(), 1);
         assert_eq!(d.blocks[0].rows, 0..101);
         assert!(d.rows.iter().all(|r| r.kind == Kind::Modified));
-        // "was" and "is" share their last letter.
-        assert_eq!(hot(&d.rows[7].old), Some("wa"));
+        assert_eq!(hot(&d.rows[7].old), ["was"]);
     }
 
     #[test]
@@ -745,8 +872,8 @@ mod tests {
         let row = &d.rows[1];
         assert!(row.old.as_ref().unwrap().no_eol);
         assert!(!row.new.as_ref().unwrap().no_eol);
-        assert_eq!(row.old.as_ref().unwrap().hot, None);
-        assert_eq!(row.new.as_ref().unwrap().hot, None);
+        assert!(row.old.as_ref().unwrap().hot.is_empty());
+        assert!(row.new.as_ref().unwrap().hot.is_empty());
         // CRLF is displayed as LF; a pure line-ending change still shows as Modified.
         let d = doc(&format!("{HEAD}@@ -1 +1 @@\n-same\r\n+same\n"));
         assert_eq!(kinds(&d), [Modified]);
@@ -765,35 +892,91 @@ mod tests {
     }
 
     #[test]
-    fn trim_spans_multibyte_chars() {
+    fn each_edited_piece_gets_its_own_mark() {
+        let pair = |old: &str, new: &str| {
+            let d = doc(&format!("{HEAD}@@ -1 +1 @@\n-{old}\n+{new}\n"));
+            assert_eq!(kinds(&d), [Kind::Modified]);
+            (hot(&d.rows[0].old), hot(&d.rows[0].new))
+        };
+        // Two small edits far apart are two marks; the respaced `=` is none.
+        assert_eq!(
+            pair(
+                "let total = count_items(list, 10);",
+                "let sum   = count_items(rows, 10);"
+            ),
+            (
+                vec!["total".to_string(), "list".into()],
+                vec!["sum".to_string(), "rows".into()]
+            )
+        );
+        // A name is one piece: the whole of it is marked, not its changed tail.
+        assert_eq!(
+            pair("count_items(a)", "count_rows(a)"),
+            (vec!["count_items".to_string()], vec!["count_rows".into()])
+        );
+        // Spacing alone marks nothing.
+        assert_eq!(pair("a  =  b;", "a = b;"), (vec![], vec![]));
+        // An insertion marks only the side that has it.
+        assert_eq!(pair("f(a)", "f(a, b)"), (vec![], vec![", b".to_string()]));
+        // Marks a few columns apart with no word between them are one mark...
+        assert_eq!(
+            pair("x = a.b + 1", "x = c.d + 1"),
+            (vec!["a.b".to_string()], vec!["c.d".into()])
+        );
+        // ...but an unchanged word between them, however short, keeps them two.
+        assert_eq!(
+            pair("x = a b c + 1", "x = d b e + 1"),
+            (
+                vec!["a".to_string(), "c".into()],
+                vec!["d".to_string(), "e".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn marks_are_columns_not_bytes() {
         let d = doc(&format!(
-            "{HEAD}@@ -1 +1 @@\n-let café = 1;\n+let caféé = 12;\n"
+            "{HEAD}@@ -1 +1 @@\n-let café = wide(1);\n+let caféé = wide(12);\n"
         ));
         let (old, new) = (
             d.rows[0].old.as_ref().unwrap(),
             d.rows[0].new.as_ref().unwrap(),
         );
-        fn hot(c: &Cell) -> &str {
-            &c.text[c.hot.clone().unwrap()]
-        }
-        assert_eq!(hot(old), " = 1");
-        assert_eq!(hot(new), "é = 12");
-        // Char offsets for painting: "let café" is 8 chars (9 bytes).
-        assert_eq!((old.chars, new.chars), (13, 15));
-        assert_eq!(old.hot, Some(9..13));
-        assert_eq!(old.hot_chars, Some(8..12));
-        assert_eq!(new.hot, Some(9..16));
-        assert_eq!(new.hot_chars, Some(8..14));
+        assert_eq!(old.marked(), ["café", "1"]);
+        assert_eq!(new.marked(), ["caféé", "12"]);
+        // "let " is 4 columns; "é" is two bytes and one column.
+        assert_eq!(old.hot, [4..8, 16..17]);
+        assert_eq!(new.hot, [4..9, 17..19]);
         for c in [old, new] {
             assert_eq!(c.chars, c.text.chars().count());
-            let (h, hc) = (c.hot.clone().unwrap(), c.hot_chars.clone().unwrap());
-            assert_eq!(c.text[..h.start].chars().count(), hc.start);
-            assert_eq!(c.text[..h.end].chars().count(), hc.end);
         }
-        // Pure insertion inside a line: only the new side is hot.
-        let d = doc(&format!("{HEAD}@@ -1 +1 @@\n-ab\n+aXb\n"));
-        assert_eq!(d.rows[0].old.as_ref().unwrap().hot, None);
-        assert_eq!(d.rows[0].new.as_ref().unwrap().hot, Some(1..2));
+    }
+
+    #[test]
+    fn a_pair_too_long_to_split_gets_one_mark() {
+        let line = |a: &str, b: &str| format!("{a} {} {b}", "pad ".repeat(MARK_MAX_BYTES / 4));
+        let d = doc(&format!(
+            "{HEAD}@@ -1 +1 @@\n-{}\n+{}\n",
+            line("one", "two"),
+            line("uno", "dos")
+        ));
+        let old = d.rows[0].old.as_ref().unwrap();
+        // One mark from the first differing column to the last.
+        assert_eq!(old.hot, [0..old.chars]);
+        assert_eq!(d.rows[0].new.as_ref().unwrap().hot.len(), 1);
+
+        // Short enough to split, but every piece differs: too big a table.
+        let words = |tag: &str| {
+            (0..80)
+                .map(|i| format!("{tag}{i}{tag}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut build = Builder::default();
+        let mut a = build.cell(1, words("a").as_bytes());
+        let mut b = build.cell(1, words("b").as_bytes());
+        mark(&mut a, &mut b);
+        assert_eq!((a.hot, b.hot), (vec![0..a.chars], vec![0..b.chars]));
     }
 
     #[test]

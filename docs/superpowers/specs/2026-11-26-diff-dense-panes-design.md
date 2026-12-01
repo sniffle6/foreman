@@ -1,7 +1,6 @@
 # Diff window: dense panes
 
-**Status: built on `diff-dense-panes`, tests green, not yet judged in the
-app.** Both open decisions at the end are settled: dense panes, branched from
+**Status: built on `diff-dense-panes`, judged in the app and accepted.** Both open decisions at the end are settled: dense panes, branched from
 `main` after `git-on-remotes` was fast-forwarded into it.
 
 ## The problem
@@ -61,15 +60,14 @@ After this the Diff window still reads differently from Rider, biggest gap
 first. The Rider side of this list is from memory, not a side-by-side check.
 
 1. No syntax colour. Needs a highlighter dependency; its own session.
-2. Changed text is one run per line (`diff.rs` `trim`: common prefix and
-   suffix removed). Rider marks each changed word.
-3. Blocks are git's hunks, with removed line *n* paired to added line *n*.
-   Rider splits a large rewrite into smaller changes.
-4. Long unchanged stretches are not folded.
-5. Ribbons are straight quads, not curves.
+2. A run of changed lines is one block. Rider splits a large rewrite into
+   smaller changes.
+3. Long unchanged stretches are not folded.
+4. Ribbons are straight quads, not curves.
 
-Items 2 and 3 decide whether a ribbon points at the right thing. Word-level
-highlight is the suggested follow-up: parser-only, no new dependency.
+Two items that stood here are done since: removed and added lines are paired
+by likeness rather than position, and each edited word gets its own mark
+(`diff.rs` `align` and `mark`).
 
 ## Open decisions (the user's)
 
