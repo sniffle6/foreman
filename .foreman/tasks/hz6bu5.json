@@ -4,10 +4,14 @@
   "title": "Site, the git script builder, and the seam taking a Site",
   "body": "Add Site (Local(PathBuf) or Remote { remote, dir }) and make the one place a git process is built take a Site instead of a local cwd. Every existing caller passes Site::Local. Nothing visible changes and nothing reaches a Remote yet.\nSpec: docs/superpowers/specs/2026-11-25-git-on-remotes-design.md (read The Site, The seam, Tests)\nBlocked by: None\n\nFiles:\n- src/git_history/git.rs: fn command, and spawn, output, write. These three take a Site.\n- src/remote_browse.rs: ssh_args and remote_line are reused as they are for the Remote arm.\n- src/remote.rs: sh_quote is the Posix quoting (the one remote_git uses); posix_line is the wrap. home_relative shows how a ~ directory is handled.\n- src/remote_probe.rs: spawn_network is the pattern for refusing a network process under cfg(test).\n- CONTEXT.md: add the Site glossary entry, text exactly as in the spec's Vocabulary section.\n\nThe Remote arm: ssh with remote_browse::ssh_args and one wrapped script that changes to dir, exports GIT_TERMINAL_PROMPT=0 (and GIT_OPTIONAL_LOCKS=0 for reads), then runs git --no-pager with each argument quoted. The builder is a pure function from (Site, args, read or write) to the ssh argv. remote is the Remote's name, resolved against Settings when a command runs; a deleted Remote is an error, not a stale address. dir is a string in the Remote's own path form and is never joined or normalised with this PC's path rules. Posix Remotes only; a Windows Remote is refused by the builder.\n\nDone when:\n- The script builder is table-tested: quoting of every argument shape in use (paths with spaces and quotes, a multi-line message, a leading dash), the directory forms (~/app, /srv/app, a name with spaces), read versus write environment.\n- A test shows a Local Site produces today's command exactly.\n- Under cfg(test) the seam refuses to start a network process.\n- Every existing git_history test passes unchanged against Site::Local.\n- The Site entry is in CONTEXT.md.\n- No UI change, no new window state, no caller passes a Remote Site.\nGate: cargo test --target-dir target/agent\n\nClose-out for this plan (this overrides the close-out lines in your prompt): commit your work on your card branch with the Card trailer, then STOP. Do not run kanban integrate, kanban done or kanban wait. The orchestrator reviews your pane and your commits first, then integrates. End on the four final-report lines (Landed, Follow-ups, Plan impact, Decisions). Stage only your own files by name; never stage .foreman/. Build and test only with --target-dir target/agent; never stop a process named foreman.",
   "state": "done",
+  "shipped": {
+    "name": "v0.10.0",
+    "at": "2026-12-01T04:22:45Z"
+  },
   "planned": {
     "name": "git-on-remotes",
     "wave": 1
   },
   "created": "2026-11-26T03:13:03Z",
-  "updated": "2026-11-26T04:06:59Z"
+  "updated": "2026-12-01T04:22:45Z"
 }
