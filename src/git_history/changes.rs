@@ -766,6 +766,24 @@ impl ChangesView {
             self.acts.push(HistoryAct::PinToggled);
         }
     }
+    /// A Site chosen from the strip's menu: shown and pinned, or the next
+    /// focused terminal would take it back. On a Remote the directory is the
+    /// Project's there. The manager saves every pick, one made while
+    /// already pinned included (`HistoryAct::PinToggled`).
+    fn pick(&mut self, ctx: &egui::Context, pick: strip::Pick) {
+        let site = match pick {
+            strip::Pick::Local => self.local(),
+            strip::Pick::Remote(name) => Some(git::Site::on_remote(
+                &name,
+                None,
+                self.home.as_deref(),
+                &crate::config::live(ctx).remotes,
+            )),
+        };
+        self.set_site(site);
+        self.pinned = true;
+        self.acts.push(HistoryAct::PinToggled);
+    }
     /// A saved pin: that Site, pinned, even when its Remote is gone (the
     /// read then says so; it never falls back to Local).
     pub(crate) fn restore_pin(&mut self, site: Option<git::Site>) {
@@ -1067,7 +1085,7 @@ impl ChangesView {
         let scale = zoom.factor();
         ui.painter().rect_filled(rect, 0.0, th.bg);
         let outer = rect.shrink(zoom.px(8.0));
-        self.strip(ui, outer, zoom);
+        self.strip(ui, outer, zoom, base.with("site_menu"));
         // Fixed height whatever the Site, so nothing under it moves.
         let inner = egui::Rect::from_min_max(
             egui::pos2(
@@ -1227,7 +1245,13 @@ impl ChangesView {
     }
     /// The Site strip: where git runs, the pin, and Refresh (a spinner while
     /// a read the user waits on is in flight).
-    fn strip(&mut self, ui: &mut egui::Ui, rect: egui::Rect, zoom: crate::view_scale::ViewScale) {
+    fn strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        zoom: crate::view_scale::ViewScale,
+        menu: egui::Id,
+    ) {
         let (name, dir) = strip::label(self.site.as_ref());
         let on_remote = remote_name(&self.site).is_some();
         let refresh_hint = match on_remote {
@@ -1255,10 +1279,14 @@ impl ChangesView {
             } else {
                 strip::Refresh::Ready(refresh_hint)
             }),
+            menu,
         };
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         zoom.apply(&mut ui);
         let clicked = strip::show(&mut ui, rect, &bar, zoom.factor(), &mut self.strip_cache);
+        if let Some(pick) = clicked.site {
+            self.pick(ui.ctx(), pick);
+        }
         if clicked.pin {
             if self.pinned {
                 self.unpin();
@@ -1998,6 +2026,27 @@ mod tests {
         });
         view.started = Some(Instant::now());
         cancel
+    }
+
+    /// A pick from the Site menu is a pin: the Site moves at once, focus no
+    /// longer moves it, and every pick is saved, a second one included.
+    #[test]
+    fn a_picked_site_is_shown_and_pinned() {
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let home = PathBuf::from(r"H:\src\app");
+        let local = git::Site::Local(home.clone());
+        let mut view = ChangesView::new(Some(home));
+        view.pick(&ctx, strip::Pick::Remote("box".into()));
+        assert_eq!((view.site(), view.pinned()), (Some(&on_box("~/app")), true));
+        assert!(matches!(view.acts.as_slice(), [HistoryAct::PinToggled]));
+        view.follow(local.clone());
+        assert_eq!(view.site(), Some(&on_box("~/app")));
+        // Already pinned: the new Site still has to be saved.
+        view.acts.clear();
+        view.pick(&ctx, strip::Pick::Local);
+        assert_eq!((view.site(), view.pinned()), (Some(&local), true));
+        assert!(matches!(view.acts.as_slice(), [HistoryAct::PinToggled]));
     }
 
     /// Follow and pin as pure state: a new Site cancels the read and drops

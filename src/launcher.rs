@@ -255,6 +255,17 @@ fn state_line(spots: &[Spot], on: Option<usize>) -> String {
 /// a short tooltip; the state line under the strip says the rest. Offline is
 /// dimmed, not disabled: the probe cannot see through a `ProxyJump`.
 fn strip(spots: &[Spot], on: Option<usize>) -> Vec<crate::hover_menu::Seg<Launch>> {
+    where_segs(spots, on, |name| Launch::Where(name.map(str::to_owned)))
+}
+
+/// The where-strip's segments for any menu that chooses between this PC and
+/// a Remote (the Git windows' Site menu is the other one). `act` is what a
+/// click on this PC (`None`) or on the Remote of that name returns.
+pub(crate) fn where_segs<A>(
+    spots: &[Spot],
+    on: Option<usize>,
+    act: impl Fn(Option<&str>) -> A,
+) -> Vec<crate::hover_menu::Seg<A>> {
     use crate::hover_menu::{Seg, SegMark};
     let mut segs = vec![Seg {
         label: "Local".into(),
@@ -262,7 +273,7 @@ fn strip(spots: &[Spot], on: Option<usize>) -> Vec<crate::hover_menu::Seg<Launch
         mark: SegMark::None,
         dim: false,
         tip: "This PC".into(),
-        act: Launch::Where(None),
+        act: act(None),
     }];
     for (i, s) in spots.iter().enumerate() {
         let (mark, state) = match &s.reach {
@@ -288,7 +299,7 @@ fn strip(spots: &[Spot], on: Option<usize>) -> Vec<crate::hover_menu::Seg<Launch
             mark,
             dim: s.reach == Reach::Offline,
             tip,
-            act: Launch::Where(Some(s.name.to_string())),
+            act: act(Some(s.name)),
         });
     }
     segs

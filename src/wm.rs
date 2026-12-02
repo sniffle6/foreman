@@ -11004,20 +11004,9 @@ fn terminal_site(
     let Some(name) = remote else {
         return project.map(|p| crate::git_history::Site::Local(p.to_path_buf()));
     };
-    let dir = match dir {
-        Some(dir) => dir.to_owned(),
-        None => crate::remote::find(remotes, name)
-            .ok()
-            .and_then(|r| {
-                let project = project.map(|p| p.display().to_string());
-                crate::remote::launch_dir(r, None, project.as_deref()).ok()
-            })
-            .unwrap_or_default(),
-    };
-    Some(crate::git_history::Site::Remote {
-        remote: name.to_owned(),
-        dir,
-    })
+    Some(crate::git_history::Site::on_remote(
+        name, dir, project, remotes,
+    ))
 }
 
 /// What a Git window saves: its Site only when pinned.

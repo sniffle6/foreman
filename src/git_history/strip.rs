@@ -16,6 +16,8 @@ const BUTTON: f32 = 22.0;
 /// The chip's height, its side padding, and the gap to the directory.
 const CHIP_H: f32 = 18.0;
 const CHIP_PAD: f32 = 8.0;
+/// The chip's corners: the menu's own, so the two read as one control.
+const CHIP_RADIUS: f32 = 4.0;
 const GAP: f32 = 8.0;
 
 /// The label's tooltip on this PC and on a Remote.
@@ -56,12 +58,66 @@ pub(super) struct Strip<'a> {
     pub pin: Option<bool>,
     pub pin_hint: &'a str,
     pub refresh: Option<Refresh<'a>>,
+    /// The Site menu's id: the window's own, since the menu's open state
+    /// lives under it.
+    pub menu: egui::Id,
+}
+
+/// A choice from the Site menu under the chip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Pick {
+    Local,
+    /// A Remote's name, as Settings spells it.
+    Remote(String),
+}
+
+/// The chevron that marks the chip as a menu, and its gap from the name.
+/// Shown only while there is a Remote to choose.
+const CARET_W: f32 = 7.0;
+const CARET_GAP: f32 = 6.0;
+
+/// The Site menu: the launcher's where choices, one to a row, with the Site
+/// shown selected.
+/// Built only while the menu is open, which is what keeps the reach probes
+/// to while it is on screen.
+fn site_menu(ctx: &egui::Context, strip: &Strip) -> Vec<crate::hover_menu::Entry<Pick>> {
+    let live = crate::config::live(ctx);
+    let spots: Vec<crate::launcher::Spot> = live
+        .remotes
+        .iter()
+        .map(|r| crate::launcher::Spot {
+            name: &r.name,
+            target: &r.target,
+            shell: r.shell,
+            reach: crate::remote_probe::reach(ctx, &r.target),
+            port: None,
+            agents: None,
+        })
+        .collect();
+    let on = spots
+        .iter()
+        .position(|s| strip.remote && s.name.eq_ignore_ascii_case(strip.name));
+    let mut segs = crate::launcher::where_segs(&spots, on, |name| {
+        name.map_or(Pick::Local, |n| Pick::Remote(n.to_owned()))
+    });
+    // A Remote gone from Settings is still not this PC.
+    if strip.remote
+        && on.is_none()
+        && let Some(local) = segs.first_mut()
+    {
+        local.selected = false;
+    }
+    segs.into_iter()
+        .map(crate::hover_menu::Entry::Choice)
+        .collect()
 }
 
 #[derive(Default)]
 pub(super) struct Clicked {
     pub pin: bool,
     pub refresh: bool,
+    /// A Site chosen from the chip's menu.
+    pub site: Option<Pick>,
     /// Where the Refresh button was drawn.
     #[cfg(test)]
     pub refresh_at: Option<egui::Rect>,
@@ -107,6 +163,7 @@ struct Key {
     name: String,
     dir: String,
     remote: bool,
+    pick: bool,
     room: f32,
     font: egui::FontId,
     text: egui::Color32,
@@ -156,10 +213,18 @@ pub(super) fn show(
     let font = egui::TextStyle::Body.resolve(ui.style());
     let (chip_pad, gap) = (CHIP_PAD * scale, GAP * scale);
     let room = ui.available_width();
+    // With no Remote there is nothing to choose: the chip is only a label.
+    let pick = !crate::config::live(ui.ctx()).remotes.is_empty();
+    let caret_slot = if pick {
+        (CARET_GAP + CARET_W) * scale
+    } else {
+        0.0
+    };
     let fresh = cache.key.as_ref().is_some_and(|k| {
         k.name == strip.name
             && k.dir == strip.dir
             && k.remote == strip.remote
+            && k.pick == pick
             && k.room == room
             && k.font == font
             && k.text == th.text
@@ -172,7 +237,7 @@ pub(super) fn show(
         // Every candidate is `name · <dir as shown>`: only the directory
         // is measured, beside the chip.
         let lead = strip.name.len() + " · ".len();
-        let beside = name.size().x + 2.0 * chip_pad + gap;
+        let beside = name.size().x + caret_slot + 2.0 * chip_pad + gap;
         let width = |t: &str| beside + layout(&t[lead..], th.dim).size().x;
         let whole = format!("{} · {}", strip.name, strip.dir);
         let shown = if width(&whole) <= room {
@@ -187,6 +252,7 @@ pub(super) fn show(
             name: strip.name.to_owned(),
             dir: strip.dir.to_owned(),
             remote: strip.remote,
+            pick,
             room,
             font,
             text: th.text,
@@ -194,21 +260,55 @@ pub(super) fn show(
         });
     }
     let label = egui::Rect::from_min_max(row.min, egui::pos2(row.min.x + room, row.max.y));
-    ui.interact(label, ui.id().with("site"), egui::Sense::hover())
-        .on_hover_text(if strip.remote { REMOTE_TIP } else { LOCAL_TIP });
     let painter = ui.painter_at(label);
     if let (Some(name), Some(dir)) = (&cache.name, &cache.dir) {
+        let chip_w = name.size().x + caret_slot + 2.0 * chip_pad;
         let chip = egui::Rect::from_center_size(
-            egui::pos2(row.min.x + name.size().x / 2.0 + chip_pad, row.center().y),
-            egui::vec2(name.size().x + 2.0 * chip_pad, CHIP_H * scale),
+            egui::pos2(row.min.x + chip_w / 2.0, row.center().y),
+            egui::vec2(chip_w, CHIP_H * scale),
         );
+        // The chip opens its menu on hover, so the tooltip keeps clear of it.
+        let tip_at = if pick {
+            egui::Rect::from_min_max(
+                egui::pos2(chip.max.x.min(label.max.x), row.min.y),
+                label.max,
+            )
+        } else {
+            label
+        };
+        ui.interact(tip_at, ui.id().with("site"), egui::Sense::hover())
+            .on_hover_text(if strip.remote { REMOTE_TIP } else { LOCAL_TIP });
+        if pick {
+            let ctx = ui.ctx().clone();
+            clicked.site = crate::hover_menu::show(
+                &mut ui,
+                strip.menu,
+                chip.intersect(label),
+                ctx.content_rect(),
+                || site_menu(&ctx, strip),
+                false,
+                false,
+            );
+        }
         let fill = if strip.remote { th.sel_bg } else { th.tab_bg };
         painter.rect_filled(
             chip,
-            egui::CornerRadius::same((CHIP_H * scale / 2.0) as u8),
+            egui::CornerRadius::same((CHIP_RADIUS * scale) as u8),
             fill,
         );
-        painter.galley(chip.center() - name.size() / 2.0, name.clone(), th.text);
+        let name_at = egui::pos2(chip.min.x + chip_pad, chip.center().y - name.size().y / 2.0);
+        painter.galley(name_at, name.clone(), th.text);
+        if pick {
+            // Drawn, not a glyph: the font's "▾" sits high and small.
+            let half = CARET_W * scale / 2.0;
+            let c = egui::pos2(chip.max.x - chip_pad - half, chip.center().y);
+            let stroke =
+                egui::Stroke::new(1.2 * scale, if strip.remote { th.text } else { th.dim });
+            let tip = egui::pos2(c.x, c.y + half / 2.0);
+            for dx in [-half, half] {
+                painter.line_segment([egui::pos2(c.x + dx, c.y - half / 2.0), tip], stroke);
+            }
+        }
         let at = egui::pos2(chip.max.x + gap, row.center().y - dir.size().y / 2.0);
         painter.galley(at, dir.clone(), th.dim);
     }
@@ -248,6 +348,7 @@ mod tests {
             pin: Some(false),
             pin_hint: "",
             refresh: Some(Refresh::Ready("")),
+            menu: egui::Id::new("steady"),
         };
         let mut draw = |width: f32, cache: &mut Cache| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 40.0));
@@ -268,5 +369,91 @@ mod tests {
         let narrow = draw(120.0, &mut cache);
         assert!(!std::sync::Arc::ptr_eq(&first, &narrow));
         assert!(cache.shown.starts_with("Local · …"), "{}", cache.shown);
+    }
+
+    /// Draws a strip on Remote `box` and returns each frame's pick.
+    fn frames(ctx: &egui::Context, menu: egui::Id) -> impl FnMut(Vec<egui::Event>) -> Option<Pick> {
+        let ctx = ctx.clone();
+        let mut cache = Cache::default();
+        move |events| {
+            let strip = Strip {
+                name: "box",
+                dir: "~/app",
+                remote: true,
+                pin: Some(false),
+                pin_hint: "",
+                refresh: None,
+                menu,
+            };
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+            let mut picked = None;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| picked = show(ui, rect, &strip, 1.0, &mut cache).site,
+            );
+            picked
+        }
+    }
+
+    fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn menu_open(ctx: &egui::Context, menu: egui::Id) -> bool {
+        ctx.data(|d| d.get_temp::<bool>(menu.with("open")))
+            .unwrap_or(false)
+    }
+
+    /// Inside the chip, and inside the menu's first row (Local) under it.
+    const ON_CHIP: egui::Pos2 = egui::pos2(12.0, 12.0);
+    const ON_LOCAL: egui::Pos2 = egui::pos2(14.0, 41.0);
+
+    #[test]
+    fn the_chip_opens_the_site_menu_and_a_segment_picks() {
+        let ctx = egui::Context::default();
+        let settings = crate::config::Settings {
+            remotes: vec![crate::remote::Remote {
+                name: "box".into(),
+                target: "me@box".into(),
+                shell: crate::remote::RemoteShell::Posix,
+                base: String::new(),
+                dirs: Default::default(),
+            }],
+            ..Default::default()
+        };
+        crate::config::seed_live(&ctx, &settings);
+        let menu = egui::Id::new("pick");
+        let mut frame = frames(&ctx, menu);
+        assert_eq!(frame(vec![]), None);
+        assert!(!menu_open(&ctx, menu));
+        assert_eq!(frame(vec![egui::Event::PointerMoved(ON_CHIP)]), None);
+        assert!(menu_open(&ctx, menu), "hovering the chip opens the menu");
+        frame(vec![egui::Event::PointerMoved(ON_LOCAL)]);
+        frame(vec![press(ON_LOCAL, true)]);
+        assert_eq!(frame(vec![press(ON_LOCAL, false)]), Some(Pick::Local));
+        assert!(!menu_open(&ctx, menu), "a pick closes the menu");
+    }
+
+    /// With no Remote there is nothing to choose between.
+    #[test]
+    fn without_a_remote_the_chip_opens_nothing() {
+        let ctx = egui::Context::default();
+        let menu = egui::Id::new("none");
+        let mut frame = frames(&ctx, menu);
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(ON_CHIP)]);
+        assert!(!menu_open(&ctx, menu));
+        frame(vec![egui::Event::PointerMoved(ON_LOCAL)]);
+        frame(vec![press(ON_LOCAL, true)]);
+        assert_eq!(frame(vec![press(ON_LOCAL, false)]), None);
     }
 }

@@ -787,8 +787,9 @@ pub enum HistoryAct {
     /// Show this change in the Diff window, read at this Site (the opening
     /// window's, which the Diff window keeps); `None`: no directory.
     OpenDiff(DiffTarget, Option<Site>),
-    /// A Git window was pinned or unpinned: save the workspace, and give
-    /// an unpinned window the last focused terminal's Site.
+    /// A Git window was pinned or unpinned, or a pinned one was given
+    /// another Site: save the workspace, and give an unpinned window the
+    /// last focused terminal's Site.
     PinToggled,
 }
 
@@ -1016,6 +1017,24 @@ impl HistoryView {
         if std::mem::take(&mut self.pinned) {
             self.acts.push(HistoryAct::PinToggled);
         }
+    }
+    /// A Site chosen from the strip's menu: shown and pinned, or the next
+    /// focused terminal would take it back. On a Remote the directory is the
+    /// Project's there. The manager saves every pick, one made while
+    /// already pinned included (`HistoryAct::PinToggled`).
+    fn pick(&mut self, ctx: &egui::Context, pick: strip::Pick) {
+        let site = match pick {
+            strip::Pick::Local => self.local(),
+            strip::Pick::Remote(name) => Some(Site::on_remote(
+                &name,
+                None,
+                self.home.as_deref(),
+                &crate::config::live(ctx).remotes,
+            )),
+        };
+        self.set_site(site);
+        self.pinned = true;
+        self.acts.push(HistoryAct::PinToggled);
     }
     /// A saved pin: that Site, pinned, even when its Remote is gone (the
     /// read then says so; it never falls back to Local).
@@ -1362,6 +1381,7 @@ impl HistoryView {
         ui: &mut egui::Ui,
         rect: egui::Rect,
         zoom: crate::view_scale::ViewScale,
+        menu: egui::Id,
     ) -> bool {
         let (name, dir) = strip::label(self.site.as_ref());
         let on_remote = self.remote().is_some();
@@ -1391,6 +1411,7 @@ impl HistoryView {
             } else {
                 strip::Refresh::Ready(refresh_hint)
             }),
+            menu,
         };
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         zoom.apply(&mut ui);
@@ -1399,6 +1420,9 @@ impl HistoryView {
         {
             self.refresh_btn = clicked.refresh_at.unwrap_or(egui::Rect::NOTHING);
             self.header_button_h = self.refresh_btn.height();
+        }
+        if let Some(pick) = clicked.site {
+            self.pick(ui.ctx(), pick);
         }
         if clicked.pin {
             if self.pinned {
@@ -1420,7 +1444,7 @@ impl HistoryView {
         self.scale = s;
         ui.painter().rect_filled(rect, 0.0, th.bg);
         let outer = rect.shrink(zoom.px(8.0));
-        let refresh = self.strip(ui, outer, zoom);
+        let refresh = self.strip(ui, outer, zoom, base.with("site_menu"));
         let on_remote = self.remote().is_some();
         let body = egui::Rect::from_min_max(
             egui::pos2(
@@ -3656,6 +3680,27 @@ mod tests {
             ..Default::default()
         };
         crate::config::seed_live(ctx, &settings);
+    }
+
+    /// A pick from the Site menu is a pin: the Site moves at once, focus no
+    /// longer moves it, and every pick is saved, a second one included.
+    #[test]
+    fn a_picked_site_is_shown_and_pinned() {
+        let ctx = egui::Context::default();
+        seed_remotes(&ctx);
+        let home = PathBuf::from(r"H:\src\app");
+        let local = Site::Local(home.clone());
+        let mut view = HistoryView::new(Some(home));
+        view.pick(&ctx, strip::Pick::Remote("box".into()));
+        assert_eq!((view.site(), view.pinned()), (Some(&on_box("~/app")), true));
+        assert!(matches!(view.acts.as_slice(), [HistoryAct::PinToggled]));
+        view.follow(local.clone());
+        assert_eq!(view.site(), Some(&on_box("~/app")));
+        // Already pinned: the new Site still has to be saved.
+        view.acts.clear();
+        view.pick(&ctx, strip::Pick::Local);
+        assert_eq!((view.site(), view.pinned()), (Some(&local), true));
+        assert!(matches!(view.acts.as_slice(), [HistoryAct::PinToggled]));
     }
 
     /// Follow and pin as pure state: a new Site cancels the read and drops

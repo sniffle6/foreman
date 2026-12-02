@@ -168,6 +168,35 @@ pub(crate) enum Site {
     },
 }
 
+impl Site {
+    /// Remote `name` in `dir`, or without one, in the directory a launch
+    /// from the Project at `project` runs in there (its mapping, else the
+    /// Remote's base). A Remote with no directory to name (gone, or a
+    /// Project with none) is still that Remote, with an empty directory:
+    /// the window then says why.
+    pub(crate) fn on_remote(
+        name: &str,
+        dir: Option<&str>,
+        project: Option<&std::path::Path>,
+        remotes: &[crate::remote::Remote],
+    ) -> Self {
+        let dir = match dir {
+            Some(dir) => dir.to_owned(),
+            None => crate::remote::find(remotes, name)
+                .ok()
+                .and_then(|r| {
+                    let project = project.map(|p| p.display().to_string());
+                    crate::remote::launch_dir(r, None, project.as_deref()).ok()
+                })
+                .unwrap_or_default(),
+        };
+        Site::Remote {
+            remote: name.to_owned(),
+            dir,
+        }
+    }
+}
+
 /// A read never takes optional locks; a write may.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Access {

@@ -19,13 +19,18 @@ pub enum Entry<A> {
     /// Choices side by side (the launcher's where-strip). A click returns
     /// its act and keeps the menu open. Too many to fit scroll sideways.
     Strip(Vec<Seg<A>>),
+    /// One choice on a row of its own (the Git windows' Site menu). A click
+    /// returns its act and closes the menu. Every Choice keeps the status
+    /// slot, so the labels line up; the selected one carries a bar at its
+    /// left edge.
+    Choice(Seg<A>),
     /// One dim line of state (under the where-strip). Fixed height and cut
     /// to the menu's width, so a change of text never moves or widens it.
     Note(String),
     Divider,
 }
 
-/// One choice in an [`Entry::Strip`].
+/// One choice in an [`Entry::Strip`], or an [`Entry::Choice`] row.
 pub struct Seg<A> {
     pub label: String,
     pub selected: bool,
@@ -222,7 +227,25 @@ pub fn show<A: Clone>(
                     .size()
                     .x
             }
-            Entry::HeaderText(_) | Entry::Note(_) | Entry::Divider | Entry::Strip(_) => 0.0,
+            Entry::HeaderText(_)
+            | Entry::Note(_)
+            | Entry::Divider
+            | Entry::Strip(_)
+            | Entry::Choice(_) => 0.0,
+        })
+        .fold(0.0f32, f32::max);
+    let choice_w = items
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Choice(seg) => Some(
+                MARK_SLOT
+                    + ui.painter()
+                        .layout_no_wrap(seg.label.clone(), font.clone(), th.text)
+                        .size()
+                        .x
+                        .min(SEG_TEXT_MAX),
+            ),
+            _ => None,
         })
         .fold(0.0f32, f32::max);
     // Each strip label's natural width, laid out once for sizing and drawing.
@@ -267,8 +290,9 @@ pub fn show<A: Clone>(
             _ => None,
         })
         .fold(0.0f32, f32::max);
-    let rows_w =
-        (label_w + if hint_w > 0.0 { hint_w + 40.0 } else { 0.0 } + pad * 2.0 + 16.0).max(100.0);
+    let rows_w = (label_w + if hint_w > 0.0 { hint_w + 40.0 } else { 0.0 } + pad * 2.0 + 16.0)
+        .max(choice_w + pad * 2.0)
+        .max(100.0);
     let w = menu_width(rows_w, strip_w + (pad - SEG_PAD) * 2.0, area.width());
     #[cfg(test)]
     ui.ctx()
@@ -276,7 +300,7 @@ pub fn show<A: Clone>(
     let height = |entry: &Entry<A>| match entry {
         Entry::Header(_) | Entry::HeaderText(_) => 19.0,
         Entry::Note(_) => NOTE_H,
-        Entry::Item { .. } => 22.0,
+        Entry::Item { .. } | Entry::Choice(_) => 22.0,
         Entry::Strip(_) => STRIP_H,
         Entry::Divider => 10.0,
     };
@@ -431,6 +455,49 @@ pub fn show<A: Clone>(
                         }
                         if more_right {
                             paint_fade(&fp, out.inner_rect, false, th.bg);
+                        }
+                    }
+                    Entry::Choice(seg) => {
+                        let response = mui
+                            .interact(rr, menu_id.with(("item", ri)), egui::Sense::click())
+                            .on_hover_text(&seg.tip);
+                        let mp = mui.painter();
+                        if response.hovered() {
+                            mp.rect_filled(rr, 0.0, th.sel_bg);
+                        }
+                        if seg.selected {
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(rr.min.x, rr.min.y + 3.0),
+                                egui::pos2(rr.min.x + 2.0, rr.max.y - 3.0),
+                            );
+                            mp.rect_filled(bar, egui::CornerRadius::same(1), th.border_focus);
+                        }
+                        let x = rr.min.x + pad;
+                        if seg.mark != SegMark::None {
+                            paint_mark(
+                                mp,
+                                ppp,
+                                egui::pos2(x + 3.5, rr.center().y),
+                                seg.mark,
+                                th.border_focus,
+                                th.dim,
+                            );
+                        }
+                        let x = x + MARK_SLOT;
+                        let color = if seg.dim { th.dim } else { th.text };
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            seg.label.clone(),
+                            font.clone(),
+                            color,
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(
+                            (rr.max.x - pad - x).max(0.0),
+                        );
+                        let galley = mp.layout_job(job);
+                        let at = egui::pos2(x, rr.center().y - galley.size().y / 2.0);
+                        mp.galley(at, galley, color);
+                        if response.clicked() {
+                            clicked = Some(seg.act.clone());
                         }
                     }
                     Entry::Divider => {

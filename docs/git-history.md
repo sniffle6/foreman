@@ -314,6 +314,14 @@ Gotchas:
   only without a live watch; a Remote has none, and one strip should read
   the same everywhere. Its tooltip still says when the watch is down
   (`Follow::down`). History's Refresh clears the selection.
+- **The strip's chip is the Site menu while a Remote is set up.** Hovering
+  it opens the launcher's where choices as rows (`launcher::where_segs`,
+  `hover_menu::Entry::Choice`); a pick closes the menu, shows
+  that Site and pins the window (`pick` in both views), or the next focused
+  terminal would take it back. A Remote's directory is the Project's there
+  (`Site::on_remote`), so a repo elsewhere on that Remote is still reached
+  only by focusing a terminal in it. A pick made while already pinned must
+  still push `HistoryAct::PinToggled`, or the saved pin keeps the old Site.
 - Our own reads don't wake it: they run with `GIT_OPTIONAL_LOCKS=0` and
   write nothing. `our_own_reads_never_wake_the_watch` pins that.
 - The watch thread runs while a view or card holds it, even when minimized,
