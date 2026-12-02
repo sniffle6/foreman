@@ -328,6 +328,8 @@ pub struct Settings {
     /// Edge the task-manager panel is docked against. Survives minimize-all
     /// and restart; only changes when the user moves the panel in the tree.
     pub panel_dock: crate::wm::Dir,
+    /// Which list the task-manager panel shows: projects or agents by state.
+    pub panel_mode: crate::panel::PanelMode,
     /// Master switch for Bell attention (the visual pulse; any later sound or
     /// push notification must honor the same key). Edited in the Bell pane
     /// (`Field::BellOn`). Missing key = on.
@@ -422,6 +424,7 @@ impl Default for Settings {
             panel_collapsed: false,
             panel_width: crate::panel::PANEL_W,
             panel_dock: crate::wm::Dir::Right,
+            panel_mode: crate::panel::PanelMode::Projects,
             bell: true,
             default_shell: DefaultShell::PowerShell,
             scrollback_lines: 10_000,

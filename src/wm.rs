@@ -5816,6 +5816,25 @@ impl WindowManager {
         None
     }
 
+    /// The panel's Projects / Agents choice, for settings persistence.
+    pub fn panel_mode(&self) -> Option<crate::panel::PanelMode> {
+        self.windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .find_map(|t| match &t.content {
+                Content::TaskManager(v) => Some(v.mode),
+                _ => None,
+            })
+    }
+
+    pub fn set_panel_mode(&mut self, mode: crate::panel::PanelMode) {
+        for t in self.windows.iter_mut().flat_map(|w| &mut w.tabs) {
+            if let Content::TaskManager(v) = &mut t.content {
+                v.mode = mode;
+            }
+        }
+    }
+
     fn panel_dock(&self) -> Dir {
         self.panel_prefs().map(|(_, _, d)| d).unwrap_or(Dir::Right)
     }

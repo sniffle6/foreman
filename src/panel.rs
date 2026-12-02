@@ -310,6 +310,86 @@ pub struct PanelModel {
     pub update: Option<UpdateChip>,
 }
 
+/// Which list the expanded side-docked panel shows. Top/bottom docks and the
+/// collapsed rail always show projects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelMode {
+    #[default]
+    Projects,
+    /// Every open agent Session across all projects, grouped by state.
+    Agents,
+}
+
+/// Agents-view sections, declared in triage order (the derived `Ord` is the
+/// paint order): what blocks on the human first, what they have not looked at
+/// next, then what needs nothing from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentGroup {
+    NeedsYou,
+    Done,
+    Working,
+    Idle,
+    /// An agent with no badge: the setting is off, no hook event yet, or a
+    /// launch that gets no hooks (`docs/agent-state.md`).
+    NoState,
+}
+
+impl AgentGroup {
+    pub fn of(badge: Option<crate::agent_state::AgentBadge>) -> Self {
+        use crate::agent_state::AgentState;
+        match badge.map(|b| (b.state, b.finished)) {
+            Some((AgentState::NeedsYou, _)) => Self::NeedsYou,
+            Some((AgentState::Working, _)) => Self::Working,
+            Some((AgentState::Idle, true)) => Self::Done,
+            Some((AgentState::Idle, false)) => Self::Idle,
+            None => Self::NoState,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "NEEDS YOU",
+            Self::Done => "DONE",
+            Self::Working => "WORKING",
+            Self::Idle => "IDLE",
+            Self::NoState => "NO STATE",
+        }
+    }
+}
+
+/// The Agents view's rows: every live agent Session as `(project index, tab
+/// index)` into `model.projects`, bucketed by state. Empty groups are left
+/// out; rows keep panel order inside a group. `state_gate` is the
+/// agent-state setting: off, every agent lands in `NoState`.
+pub fn agent_groups(
+    model: &PanelModel,
+    state_gate: bool,
+) -> Vec<(AgentGroup, Vec<(usize, usize)>)> {
+    let mut rows: Vec<(AgentGroup, (usize, usize))> = Vec::new();
+    for (pi, proj) in model.projects.iter().enumerate() {
+        for (ti, t) in proj.tabs.iter().enumerate() {
+            let RowKind::Terminal(icon) = t.kind else {
+                continue;
+            };
+            if icon.agent_label().is_none() || t.exited {
+                continue;
+            }
+            let badge = state_gate.then_some(t.agent).flatten();
+            rows.push((AgentGroup::of(badge), (pi, ti)));
+        }
+    }
+    rows.sort_by_key(|(group, _)| *group); // stable: panel order survives
+    let mut groups: Vec<(AgentGroup, Vec<(usize, usize)>)> = Vec::new();
+    for (group, at) in rows {
+        match groups.last_mut() {
+            Some((last, v)) if *last == group => v.push(at),
+            _ => groups.push((group, vec![at])),
+        }
+    }
+    groups
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PanelBtn {
     Min,
@@ -345,6 +425,9 @@ pub struct PanelView {
     /// leaf (all projects minimized) so re-tile does not shove it back to the
     /// right rail. Only changes when the user moves the panel in the tree.
     pub dock: Dir,
+    /// Projects tree or the status-grouped Agents list. Persisted in
+    /// settings.json (`panel_mode`).
+    pub mode: PanelMode,
     pub scroll: f32,
     thumb_drag: Option<PanelThumbDrag>,
     thumb_seen: Option<std::time::Instant>,
@@ -386,6 +469,7 @@ impl PanelView {
             collapsed,
             expanded_width: expanded_width.clamp(PANEL_MIN_EXPANDED, PANEL_MAX_SIDE),
             dock,
+            mode: PanelMode::default(),
             scroll: 0.0,
             thumb_drag: None,
             thumb_seen: None,
@@ -465,7 +549,13 @@ impl PanelView {
             } else {
                 self.paint_columns(ui, body, base);
             }
+        } else if self.mode == PanelMode::Agents {
+            let body = self.paint_mode_switch(ui, body, base, state_gate);
+            // Agent rows are a projection, not an order the user owns.
+            self.drag = None;
+            self.paint_agents(ui, body, base, state_gate);
         } else {
+            let body = self.paint_mode_switch(ui, body, base, state_gate);
             let row_h = 22.0;
             // Entry clamp: `scroll` may carry a large x-offset back from a wide
             // horizontal dock; without it every row paints above the rect (panel
@@ -515,6 +605,7 @@ impl PanelView {
                                 path: proj.path,
                                 uid: proj.uid,
                             }),
+                            suffix: None,
                         },
                     ));
                 }
@@ -552,6 +643,7 @@ impl PanelView {
                                     path: t.path,
                                     uid: t.uid,
                                 }),
+                                suffix: None,
                             },
                         ));
                     }
@@ -1032,6 +1124,7 @@ impl PanelView {
                         path: proj.path,
                         uid: proj.uid,
                     }),
+                    suffix: None,
                 },
             ));
             y += row_h;
@@ -1068,6 +1161,7 @@ impl PanelView {
                             path: t.path,
                             uid: t.uid,
                         }),
+                        suffix: None,
                     },
                 ));
                 y += row_h;
@@ -1628,6 +1722,195 @@ impl PanelView {
         }
     }
 
+    /// The Projects / Agents switch across the top of the expanded side-docked
+    /// panel. Returns `body` with the switch's band removed. While the Agents
+    /// list is hidden, a dot beside its label says an agent needs you.
+    fn paint_mode_switch(
+        &mut self,
+        ui: &mut egui::Ui,
+        body: egui::Rect,
+        base: egui::Id,
+        state_gate: bool,
+    ) -> egui::Rect {
+        const SWITCH_H: f32 = 22.0;
+        let th = crate::theme::live(ui.ctx());
+        let band = egui::Rect::from_min_max(
+            body.min,
+            egui::pos2(body.max.x, (body.min.y + SWITCH_H).min(body.max.y)),
+        );
+        let p = ui.painter_at(band);
+        let font = egui::FontId::proportional(11.0);
+        let needs_you = state_gate
+            && self.mode != PanelMode::Agents
+            && agent_groups(&self.model, true)
+                .first()
+                .is_some_and(|(group, _)| *group == AgentGroup::NeedsYou);
+        let mut x = band.min.x + 8.0;
+        for (mode, label) in [
+            (PanelMode::Projects, "Projects"),
+            (PanelMode::Agents, "Agents"),
+        ] {
+            let w = p
+                .layout_no_wrap(label.to_owned(), font.clone(), th.dim)
+                .size()
+                .x;
+            let hit = egui::Rect::from_min_size(
+                egui::pos2(x - 4.0, band.min.y),
+                egui::vec2(w + 8.0, band.height()),
+            );
+            let resp = ui.interact(
+                hit.intersect(band),
+                base.with(("panel-mode", label)),
+                egui::Sense::click(),
+            );
+            let on = self.mode == mode;
+            p.text(
+                egui::pos2(x, band.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                font.clone(),
+                if on || resp.hovered() {
+                    th.text
+                } else {
+                    th.dim
+                },
+            );
+            if on {
+                p.line_segment(
+                    [
+                        egui::pos2(x, band.max.y - 1.5),
+                        egui::pos2(x + w, band.max.y - 1.5),
+                    ],
+                    egui::Stroke::new(1.5, th.border_focus),
+                );
+            }
+            if resp.clicked() && !on {
+                self.mode = mode;
+                self.scroll = 0.0;
+            }
+            x += w + 14.0;
+            if mode == PanelMode::Agents && needs_you {
+                p.circle_filled(egui::pos2(x - 8.0, band.center().y), 2.5, th.bell);
+            }
+        }
+        p.line_segment(
+            [band.left_bottom(), band.right_bottom()],
+            egui::Stroke::new(1.0, th.border.gamma_multiply(0.6)),
+        );
+        let mut rest = body;
+        rest.min.y = band.max.y;
+        rest
+    }
+
+    /// Agents view: every open agent Session across all projects, one section
+    /// per state in triage order. Rows are ordinary session rows (click
+    /// focuses, hover shows min/close) with the project's name in the
+    /// right-edge slot; they are not draggable.
+    fn paint_agents(
+        &mut self,
+        ui: &mut egui::Ui,
+        body: egui::Rect,
+        base: egui::Id,
+        state_gate: bool,
+    ) {
+        const HEAD_H: f32 = 20.0;
+        let th = crate::theme::live(ui.ctx());
+        let row_h = 22.0;
+        let groups = agent_groups(&self.model, state_gate);
+        let hint_h = if state_gate { 0.0 } else { HEAD_H };
+        let content_h = 4.0
+            + hint_h
+            + groups
+                .iter()
+                .map(|(_, rows)| HEAD_H + rows.len() as f32 * row_h + 4.0)
+                .sum::<f32>();
+        let scrollbar = self.prepare_scrollbar(ui, body, base, ScrollAxis::Vertical, content_h);
+        let mut rows_rect = body;
+        if let Some(s) = &scrollbar {
+            rows_rect.max.x = (s.band.min.x - 2.0).max(rows_rect.min.x);
+        }
+        let p = ui.painter().with_clip_rect(rows_rect);
+        let small = egui::FontId::proportional(10.0);
+        let mut y = body.min.y + 4.0 - self.scroll;
+        if !state_gate {
+            p.text(
+                egui::pos2(rows_rect.min.x + 8.0, y + HEAD_H / 2.0),
+                egui::Align2::LEFT_CENTER,
+                "Agent state is off (Settings → Agents)",
+                small.clone(),
+                th.dim,
+            );
+            y += hint_h;
+        }
+        if groups.is_empty() {
+            p.text(
+                egui::pos2(rows_rect.min.x + 8.0, y + HEAD_H / 2.0),
+                egui::Align2::LEFT_CENTER,
+                "No agents open",
+                small.clone(),
+                th.dim,
+            );
+        }
+
+        let mut specs: Vec<(egui::Rect, egui::Id, RowPaintOwned)> = Vec::new();
+        for (group, rows) in &groups {
+            let color = if *group == AgentGroup::NeedsYou {
+                th.bell
+            } else {
+                th.dim
+            };
+            p.text(
+                egui::pos2(rows_rect.min.x + 8.0, y + HEAD_H / 2.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{}  {}", group.label(), rows.len()),
+                small.clone(),
+                color,
+            );
+            y += HEAD_H;
+            for &(pi, ti) in rows {
+                let proj = &self.model.projects[pi];
+                let t = &proj.tabs[ti];
+                let row = egui::Rect::from_min_size(
+                    egui::pos2(rows_rect.min.x + 4.0, y),
+                    egui::vec2((rows_rect.width() - 8.0).max(0.0), row_h),
+                );
+                if row_visible(row, rows_rect) {
+                    specs.push((
+                        row,
+                        // The uid, not the position: a row keeps its identity
+                        // when a state change moves it to another section.
+                        base.with(("arow", t.uid)),
+                        RowPaintOwned {
+                            path: t.path,
+                            title: t.title.clone(),
+                            kind: Some(t.kind),
+                            focused: t.focused,
+                            minimized: t.minimized,
+                            background_tab: false,
+                            exited: false,
+                            bell: false,
+                            agent: None,
+                            remote: t.remote.clone(),
+                            disconnected: t.disconnected,
+                            project_row: false,
+                            folder_collapsed: None,
+                            drag_ref: None,
+                            suffix: Some(proj.title.clone()),
+                        },
+                    ));
+                }
+                y += row_h;
+            }
+            y += 4.0;
+        }
+        for (row, id, rp) in specs {
+            self.paint_row(ui, row, id, rows_rect, rp, ScrollAxis::Vertical);
+        }
+        if let Some(scrollbar) = scrollbar {
+            self.paint_scrollbar(ui, scrollbar);
+        }
+    }
+
     /// While dragging near a clip edge, advance the existing scroll offset on
     /// the current axis and request a repaint (egui only repaints on input
     /// otherwise, and a held-still pointer generates none).
@@ -1802,10 +2085,21 @@ impl PanelView {
         let font = egui::FontId::proportional(if rp.project_row { 12.5 } else { 12.0 });
         let text_x = row.min.x + 20.0;
         let badge_w = attention_badge_w(rp.agent, rp.bell);
+        let suffix = rp.suffix.as_ref().filter(|_| !over).map(|s| {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                s.clone(),
+                egui::FontId::proportional(10.0),
+                th.dim,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(row.width() * 0.4);
+            p.layout_job(job)
+        });
         let reserve = if over && rp.project_row {
             54.0 // add + min + close buttons
         } else if over {
             38.0 // min + close buttons
+        } else if let Some(g) = &suffix {
+            g.size().x + 14.0
         } else if badge_w > 0.0 {
             badge_w
         } else if rp.minimized || rp.background_tab {
@@ -1914,6 +2208,12 @@ impl PanelView {
                     plus_clicked = true;
                 }
             }
+        } else if let Some(g) = suffix {
+            let at = egui::pos2(
+                row.max.x - 8.0 - g.size().x,
+                row.center().y - g.size().y / 2.0,
+            );
+            p.galley(at, g, th.dim);
         } else if paint_attention_badge(ui, &p, row, rp.agent, rp.bell) {
             // The attention cue outranks the "min"/"tab" state labels.
         } else if rp.minimized {
@@ -1996,6 +2296,9 @@ struct RowPaintOwned {
     /// Some = this row is a drag-reorder source (expanded modes). Rail rows
     /// stay None/non-draggable.
     drag_ref: Option<PanelRowRef>,
+    /// Agents view: the owning project's title, painted dim in the right-edge
+    /// slot in place of the attention badge (the section says the state).
+    suffix: Option<String>,
 }
 
 /// Width [`paint_attention_badge`] needs at a row's right edge; 0 when it
@@ -2347,5 +2650,103 @@ mod tests {
         folded.insert(2);
         let both = vertical_content_height(&projects, &folded, row_h);
         assert_eq!(open - both, row_h * 5.0);
+    }
+
+    fn path() -> TargetPath {
+        TargetPath {
+            project: 1,
+            ptab: None,
+            window: None,
+            tab: None,
+        }
+    }
+
+    fn tab(kind: RowKind, agent: Option<(AgentState, bool)>) -> TabEntry {
+        TabEntry {
+            path: path(),
+            title: String::new(),
+            kind,
+            minimized: false,
+            active_tab: true,
+            focused: false,
+            exited: false,
+            bell: false,
+            agent: agent.map(|(state, finished)| AgentBadge { state, finished }),
+            remote: None,
+            disconnected: false,
+            rank: None,
+            uid: 0,
+        }
+    }
+
+    fn project(tabs: Vec<TabEntry>) -> ProjectEntry {
+        ProjectEntry {
+            collapsed: false,
+            path: path(),
+            title: String::new(),
+            minimized: false,
+            focused: false,
+            bell: false,
+            tabs,
+            rank: None,
+            uid: 0,
+            open_tools: HashSet::new(),
+            launch_on: None,
+        }
+    }
+
+    use crate::agent_state::{AgentBadge, AgentState};
+    use crate::icons::IconKind;
+
+    #[test]
+    fn agent_groups_bucket_agents_across_projects_in_triage_order() {
+        let claude = RowKind::Terminal(IconKind::Claude);
+        let codex = RowKind::Terminal(IconKind::Codex);
+        let model = PanelModel {
+            projects: vec![
+                project(vec![
+                    tab(claude, Some((AgentState::Idle, false))),
+                    tab(claude, Some((AgentState::Working, false))),
+                    tab(RowKind::Terminal(IconKind::PowerShell), None),
+                    tab(RowKind::Chat, None),
+                    tab(codex, None),
+                ]),
+                project(vec![
+                    tab(codex, Some((AgentState::Working, false))),
+                    tab(claude, Some((AgentState::Idle, true))),
+                    tab(claude, Some((AgentState::NeedsYou, true))),
+                ]),
+            ],
+            update: None,
+        };
+        assert_eq!(
+            agent_groups(&model, true),
+            vec![
+                (AgentGroup::NeedsYou, vec![(1, 2)]),
+                (AgentGroup::Done, vec![(1, 1)]),
+                (AgentGroup::Working, vec![(0, 1), (1, 0)]),
+                (AgentGroup::Idle, vec![(0, 0)]),
+                (AgentGroup::NoState, vec![(0, 4)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_groups_hide_state_when_the_setting_is_off_and_skip_exited_agents() {
+        let claude = RowKind::Terminal(IconKind::Claude);
+        let mut gone = tab(claude, None);
+        gone.exited = true;
+        let model = PanelModel {
+            projects: vec![project(vec![
+                tab(claude, Some((AgentState::NeedsYou, false))),
+                gone,
+                tab(claude, Some((AgentState::Working, false))),
+            ])],
+            update: None,
+        };
+        assert_eq!(
+            agent_groups(&model, false),
+            vec![(AgentGroup::NoState, vec![(0, 0), (0, 2)])]
+        );
     }
 }

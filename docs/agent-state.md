@@ -107,6 +107,11 @@ fires nothing and its rows show no badge.
   picks the one closest to the shell, so the pane keeps its Claude identity and
   Codex's events are dropped.
 
+- **The Agents view exists only in the expanded side-docked panel.** A top or
+  bottom dock and the collapsed rail always show projects, whatever
+  `panel_mode` says; there is no room for the switch there. Agents with no
+  badge are listed under NO STATE, never guessed into Idle.
+
 ## Remote Sessions
 
 Nothing is installed on a Remote, so a Claude launch there carries its hooks

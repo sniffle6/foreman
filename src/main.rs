@@ -927,6 +927,7 @@ impl eframe::App for App {
                 self.settings.panel_width,
                 self.settings.panel_dock,
             );
+            self.desktop.set_panel_mode(self.settings.panel_mode);
             if !restored && !self.landing_enabled {
                 let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                 // self.settings, not config::live: this startup block runs
@@ -1153,6 +1154,12 @@ impl eframe::App for App {
                 self.settings.panel_dock = dock;
                 settings_dirty = true;
             }
+        }
+        if let Some(mode) = self.desktop.panel_mode()
+            && mode != self.settings.panel_mode
+        {
+            self.settings.panel_mode = mode;
+            settings_dirty = true;
         }
         // OS window geometry. A pending restore is finished first: the builder's
         // with_position is scaled by the DPI of wherever Windows first placed the
