@@ -2,18 +2,7 @@
   "v": 1,
   "id": "bl1303",
   "title": "Show “time since pushed” in Git history",
-  "state": "in_progress",
-  "claim": {
-    "terminal": "t7",
-    "run": "c91aaaeababab99247e20f2945781848",
-    "agent": "claude",
-    "at": "2026-12-03T21:47:46Z"
-  },
-  "worktree": {
-    "path": "H:/claude code/foreman/.foreman/worktrees/bl1303",
-    "branch": "card/bl1303",
-    "base": "main"
-  },
+  "state": "done",
   "created": "2026-11-30T15:22:06Z",
-  "updated": "2026-12-03T21:47:46Z"
+  "updated": "2026-12-03T22:23:26Z"
 }
