@@ -67,6 +67,13 @@ runs it, and grabs a PNG of its window so you can `Read` the result.
 - `PrintWindow` captures the window's current frame. Hover fills, the leader
   pill, and modal scrims only appear under interaction, which the script does
   not drive — seed a `workspace.json` for layout, not for pointer state.
+- Posted mouse messages (`PostMessage` `WM_MOUSEMOVE` / `WM_LBUTTONDOWN`) do
+  not reach egui; tried 2026-12-02, no hover, no click. To stage a `-Keep`
+  instance, drive it over its own pipe instead: set `FOREMAN_PIPE` to
+  `foreman-ctl-<pid>-*` (list `\\.\pipe\`) and use `send` / `kanban` / `chat`.
+- Never call the CLI exe with an empty argument list from a wrapper script.
+  Zero args launches a GUI, and without the `APPDATA` override it restores and
+  rewrites the user's real `workspace.json` (happened twice 2026-12-02).
 - A hand-written `workspace.json` must be valid JSON: a project whose `cwd`
   is not a directory is skipped, and a file that fails to parse is sidelined
   as `workspace.json.corrupt-*` and the landing screen shows instead. Use
