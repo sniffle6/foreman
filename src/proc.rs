@@ -44,14 +44,25 @@ struct ProcRow {
 /// The agent a single process represents, if any: the executable's file stem
 /// (`claude.exe` → claude), else any command-line argument's stem (`…\codex.js`
 /// → codex). Matching the *stem* — never the whole path — keeps a folder named
-/// "claude code" in a path from false-positiving (same rule as the OSC title).
+/// "claude code" in a path from false-positiving.
 fn agent_of_row(row: &ProcRow) -> Option<IconKind> {
-    IconKind::from_title(&row.name).or_else(|| {
-        row.cmd
-            .iter()
-            .skip(1)
-            .find_map(|arg| IconKind::from_title(arg))
-    })
+    std::iter::once(&row.name)
+        .chain(row.cmd.iter().skip(1))
+        .find_map(|arg| {
+            let stem = std::path::Path::new(arg.trim())
+                .file_stem()?
+                .to_str()?
+                .to_ascii_lowercase();
+            if stem.contains("claude") {
+                Some(IconKind::Claude)
+            } else if stem.contains("codex") {
+                Some(IconKind::Codex)
+            } else if stem.contains("grok") {
+                Some(IconKind::Grok)
+            } else {
+                None
+            }
+        })
 }
 
 /// Is `row` really `parent`'s child, not an orphan whose dead parent's PID was
