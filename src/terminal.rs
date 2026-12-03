@@ -230,6 +230,37 @@ impl Shell {
             Shell::Bash => "wsl.exe",
         }
     }
+    fn configure_prompt(self, cmd: &mut CommandBuilder) {
+        match self {
+            Shell::PowerShell => {
+                cmd.args(crate::psreadline::prompt_init_args());
+            }
+            Shell::Cmd => {
+                if let Some(exe) = cmd.get_env("FOREMAN_EXE") {
+                    // Keep a quoted path (including spaces) in the DOSKEY
+                    // expansion. Only interactive prompt input uses the macro.
+                    let launch = format!(r#"codex="{}" shell-codex $*"#, exe.to_string_lossy());
+                    cmd.env("FOREMAN_PROMPT_MACRO", launch);
+                    cmd.args([
+                        "/K",
+                        r"%SystemRoot%\System32\doskey.exe",
+                        "%FOREMAN_PROMPT_MACRO%",
+                    ]);
+                }
+            }
+            Shell::Bash => {
+                const FUNC: &str = "BASH_FUNC_codex%%";
+                let mut pass = cmd.get_env("WSLENV").unwrap_or_default().to_os_string();
+                if !pass.is_empty() {
+                    pass.push(":");
+                }
+                pass.push(format!("{FUNC}/u"));
+                cmd.env("WSLENV", pass);
+                cmd.env(FUNC, crate::agent_command::bash_codex_function());
+            }
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Shell::Cmd => "cmd",
@@ -1167,20 +1198,13 @@ impl Session {
         ctx: egui::Context,
     ) -> std::io::Result<Session> {
         let mut cmd = CommandBuilder::new(shell.program());
-        // PowerShell edits its input buffer per UTF-16 unit, so Backspace /
-        // Delete / arrows cut non-BMP emoji in half. Fix it in PSReadLine,
-        // which owns the buffer — foreman models nothing (docs/wide-chars.md).
-        if shell == Shell::PowerShell {
-            for arg in crate::psreadline::wide_edit_fix_args() {
-                cmd.arg(arg);
-            }
-        }
         if let Some(dir) = cwd {
             cmd.cwd(dir);
         }
         for (k, v) in env {
             cmd.env(k, v);
         }
+        shell.configure_prompt(&mut cmd);
         Self::spawn_with(cmd, shell, ctx)
     }
 
@@ -1258,7 +1282,26 @@ impl Session {
         if unsafe_for_cmd && is_batch {
             return Err(refuse("batch file".into()));
         }
-        let mut session = Self::spawn_with(build(argv), Shell::Cmd, ctx.clone()).or_else(|e| {
+        let mut cmd = build(argv);
+        if let [program] = argv {
+            // `foreman open -- pwsh` is also a plain shell pane. Explicit
+            // shell commands and scripts must retain their original argv.
+            let shell = Path::new(program)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| match s.to_ascii_lowercase().as_str() {
+                    "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => {
+                        Some(Shell::PowerShell)
+                    }
+                    "cmd" | "cmd.exe" => Some(Shell::Cmd),
+                    "wsl" | "wsl.exe" | "bash" | "bash.exe" => Some(Shell::Bash),
+                    _ => None,
+                });
+            if let Some(shell) = shell {
+                shell.configure_prompt(&mut cmd);
+            }
+        }
+        let mut session = Self::spawn_with(cmd, Shell::Cmd, ctx.clone()).or_else(|e| {
             if unsafe_for_cmd {
                 return Err(refuse(format!("not directly spawnable: {e}")));
             }

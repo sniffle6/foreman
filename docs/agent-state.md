@@ -83,8 +83,17 @@ fires nothing and its rows show no badge.
   one (2026-10-19, p7 t7 as t5), and its own posts were delivered unheld while
   it worked. `agent_command::codex_in_process` adds `--no-daemon` to every
   interactive Codex Foreman spawns, which keeps the server in-process. The
-  flag needs Codex 0.156+; an older Codex rejects it and does not start. A
-  `codex` typed by hand in a shell pane still attaches to the daemon.
+  flag needs Codex 0.156+; an older Codex rejects it and does not start.
+  New local shell panes also wrap a hand-typed `codex` command so its naming
+  and state hooks inherit that pane's IDs. Open a fresh pane after updating.
+  Explicit paths, custom profile commands, and explicit server choices can
+  bypass the wrapper. Directly launching a shared-daemon TUI can still send
+  its title and state to the daemon owner's row. WSL Bash gets the launch
+  wrapper, but WSL process detection and hook installation have their own limits.
+  Verified through `foreman status --json` on 2026-12-03 with Codex 0.173.0:
+  hand-typed PowerShell and cmd Sessions with the same terminal ID in different
+  projects each received their own prompt's title and went from Working to
+  Idle. A directly dispatched Codex turn left both titles and states intact.
 - **Codex shows Needs you only when a human approves.** Verified 2026-10-15
   (Codex 0.162.1): a real approval prompt fires `PermissionRequest` and the
   row shows `needs you`; approving returns it to Working, then done. With

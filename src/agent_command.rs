@@ -156,6 +156,7 @@ const CODEX_OTHER_SUBCOMMANDS: &[&str] = &[
     "archive",
     "delete",
     "migrate-rollouts",
+    "migrate-nfs-db",
     "unarchive",
     "cloud",
     "exec-server",
@@ -194,6 +195,87 @@ pub fn codex_in_process(argv: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Bind the external command only. An existing profile alias or function
+/// owns its own launch policy. Resolve the executable at invocation so later
+/// PATH changes (for example, switching Node installations) still take effect.
+pub fn powershell_codex_init() -> String {
+    let names = |words: &[&str]| {
+        words
+            .iter()
+            .map(|w| format!("'{w}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        r#"if (!(Get-Command codex -CommandType Alias,Function -ErrorAction SilentlyContinue)) {{
+            function global:codex {{
+                $target = Get-Command codex -CommandType ExternalScript,Application -ErrorAction Stop | Select-Object -First 1
+                $launch = $args
+                if ($launch -cnotcontains '--no-daemon' -and $launch -cnotcontains '--remote' -and !($launch -clike '--remote=*')) {{
+                    if ($launch.Count -and $launch[0] -cin @({session})) {{
+                        $launch = @($launch[0], '--no-daemon') + @($launch | Select-Object -Skip 1)
+                    }} elseif (!$launch.Count -or $launch[0] -cnotin @({other})) {{
+                        $launch = @('--no-daemon') + $launch
+                    }}
+                }}
+                if ($MyInvocation.ExpectingInput) {{ $input | & $target @launch }} else {{ & $target @launch }}
+            }}
+        }}"#,
+        session = names(CODEX_SESSION_SUBCOMMANDS),
+        other = names(CODEX_OTHER_SUBCOMMANDS),
+    )
+}
+
+/// Bash's exported-function representation. WSL imports it into the user's
+/// normal shell before its startup files, so profile-defined commands win.
+pub fn bash_codex_function() -> String {
+    format!(
+        r#"() {{ local arg
+for arg in "$@"; do
+    case "$arg" in --no-daemon|--remote|--remote=*) command codex "$@"; return ;; esac
+done
+case "${{1-}}" in
+    {session}) local sub="$1"; shift; command codex "$sub" --no-daemon "$@" ;;
+    {other}) command codex "$@" ;;
+    *) command codex --no-daemon "$@" ;;
+esac
+}}"#,
+        session = CODEX_SESSION_SUBCOMMANDS.join("|"),
+        other = CODEX_OTHER_SUBCOMMANDS.join("|"),
+    )
+}
+
+/// The cmd prompt's DOSKEY macro forwards parsed arguments here. Resolve
+/// the user's command in cmd search order and keep npm prompts out of batch
+/// reparsing just as dispatch does.
+pub fn cmd_codex(args: &[String]) -> std::io::Result<std::process::ExitStatus> {
+    let cwd = std::env::current_dir()?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    let search_cwd = std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none();
+    let program = search_cwd
+        .then_some(cwd.clone())
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .flat_map(|dir| {
+            extensions
+                .split(';')
+                .filter(|ext| !ext.is_empty())
+                .map(move |ext| dir.join(format!("codex{ext}")))
+        })
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "codex was not found on PATH")
+        })?;
+    let mut argv = vec![program.to_string_lossy().into_owned()];
+    argv.extend_from_slice(args);
+    let argv = codex_in_process(&argv).unwrap_or(argv);
+    let argv = npm_codex(&argv, &cwd, &path).unwrap_or(argv);
+    std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +310,58 @@ mod tests {
 
     fn words(argv: &[&str]) -> Vec<String> {
         argv.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn hand_typed_powershell_codex_preserves_arguments_and_pane_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("codex.ps1"),
+            r#"ConvertTo-Json -Compress -InputObject (@($env:FOREMAN_TERMINAL_ID) + $args)"#,
+        )
+        .unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(tmp.path().to_owned()).chain(std::env::split_paths(&session_path())),
+        )
+        .unwrap();
+        let script = format!(
+            "{}\ncodex\ncodex resume 'a b'\ncodex exec 'x & y'\ncodex --remote=test\ncodex --no-daemon",
+            powershell_codex_init()
+        );
+        for pane in ["t4", "t8"] {
+            let output = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .env("PATH", &path)
+                .env("FOREMAN_TERMINAL_ID", pane)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let observed: Vec<Vec<String>> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                observed,
+                [
+                    words(&[pane, "--no-daemon"]),
+                    words(&[pane, "resume", "--no-daemon", "a b"]),
+                    words(&[pane, "exec", "x & y"]),
+                    words(&[pane, "--remote=test"]),
+                    words(&[pane, "--no-daemon"]),
+                ]
+            );
+        }
     }
 
     #[test]

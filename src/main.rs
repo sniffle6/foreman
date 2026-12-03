@@ -1609,6 +1609,23 @@ fn main() -> eframe::Result {
     }
     if args.len() > 1 {
         attach_parent_console();
+        if args[1] == "shell-codex" {
+            // Ctrl+C belongs to Codex. Keep this console helper alive to
+            // relay its exit status when the TUI actually exits.
+            unsafe extern "system" fn ignore_ctrl(_: u32) -> i32 {
+                1
+            }
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(ignore_ctrl), 1);
+            }
+            match agent_command::cmd_codex(&args[2..]) {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("foreman: cannot launch codex: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         std::process::exit(control::client_main(&args[1..]));
     }
     // Only the GUI process cleans up swap leftovers — every `foreman open/chat/

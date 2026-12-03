@@ -75,14 +75,17 @@ pub const WIDE_EDIT_FIX: &str = concat!(
     // both handle the caret-inside-a-pair case and still remove a whole glyph.
 );
 
-/// Spawn args that apply the fix and then hand the user an interactive shell.
-/// `-Command` runs *after* the user's profile, so these bindings win; the
-/// profile itself is still honored (we do not pass `-NoProfile`).
-pub fn wide_edit_fix_args() -> [String; 3] {
+/// Install the pane's prompt bindings after the user's profile. Encoding keeps
+/// agent names in shell setup out of Foreman's process argument scan.
+pub fn prompt_init_args() -> [String; 3] {
+    let script = format!(
+        "{WIDE_EDIT_FIX}; {}",
+        crate::agent_command::powershell_codex_init()
+    );
     [
         "-NoExit".to_string(),
-        "-Command".to_string(),
-        WIDE_EDIT_FIX.to_string(),
+        "-EncodedCommand".to_string(),
+        crate::remote::utf16le_b64(&script),
     ]
 }
 
@@ -146,9 +149,9 @@ mod tests {
 
     #[test]
     fn args_run_after_the_profile_and_keep_the_shell_interactive() {
-        let args = wide_edit_fix_args();
+        let args = prompt_init_args();
         assert_eq!(args[0], "-NoExit");
-        assert_eq!(args[1], "-Command");
+        assert_eq!(args[1], "-EncodedCommand");
         assert!(
             !args.contains(&"-NoProfile".to_string()),
             "profile must load"
