@@ -107,10 +107,13 @@ fires nothing and its rows show no badge.
   picks the one closest to the shell, so the pane keeps its Claude identity and
   Codex's events are dropped.
 
-- **The Agents view exists only in the expanded side-docked panel.** A top or
-  bottom dock and the collapsed rail always show projects, whatever
-  `panel_mode` says; there is no room for the switch there. Agents with no
-  badge are listed under NO STATE, never guessed into Idle.
+- **The Agents view needs the expanded panel.** The collapsed rail and the
+  one-line chip strip (a top/bottom dock too short for rows) always show
+  projects, whatever `panel_mode` says; there is no room for the switch there.
+  Agents with no badge are listed under NO STATE, never guessed into Idle.
+- **Top/bottom docked, the switch is a left gutter, not a top band.** Height
+  is the scarce axis there; a band would leave the shortest dock a header and
+  no rows.
 
 ## Remote Sessions
 

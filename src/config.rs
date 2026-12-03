@@ -330,6 +330,8 @@ pub struct Settings {
     pub panel_dock: crate::wm::Dir,
     /// Which list the task-manager panel shows: projects or agents by state.
     pub panel_mode: crate::panel::PanelMode,
+    /// What the panel's Agents list is sectioned by.
+    pub panel_agent_sort: crate::panel::AgentSort,
     /// Master switch for Bell attention (the visual pulse; any later sound or
     /// push notification must honor the same key). Edited in the Bell pane
     /// (`Field::BellOn`). Missing key = on.
@@ -425,6 +427,7 @@ impl Default for Settings {
             panel_width: crate::panel::PANEL_W,
             panel_dock: crate::wm::Dir::Right,
             panel_mode: crate::panel::PanelMode::Projects,
+            panel_agent_sort: crate::panel::AgentSort::Status,
             bell: true,
             default_shell: DefaultShell::PowerShell,
             scrollback_lines: 10_000,

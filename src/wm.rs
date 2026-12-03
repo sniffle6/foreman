@@ -5816,21 +5816,23 @@ impl WindowManager {
         None
     }
 
-    /// The panel's Projects / Agents choice, for settings persistence.
-    pub fn panel_mode(&self) -> Option<crate::panel::PanelMode> {
+    /// The panel's Projects / Agents choice and its Agents sort, for settings
+    /// persistence.
+    pub fn panel_mode(&self) -> Option<(crate::panel::PanelMode, crate::panel::AgentSort)> {
         self.windows
             .iter()
             .flat_map(|w| &w.tabs)
             .find_map(|t| match &t.content {
-                Content::TaskManager(v) => Some(v.mode),
+                Content::TaskManager(v) => Some((v.mode, v.agent_sort)),
                 _ => None,
             })
     }
 
-    pub fn set_panel_mode(&mut self, mode: crate::panel::PanelMode) {
+    pub fn set_panel_mode(&mut self, mode: crate::panel::PanelMode, sort: crate::panel::AgentSort) {
         for t in self.windows.iter_mut().flat_map(|w| &mut w.tabs) {
             if let Content::TaskManager(v) = &mut t.content {
                 v.mode = mode;
+                v.agent_sort = sort;
             }
         }
     }
