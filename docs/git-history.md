@@ -10,6 +10,11 @@ tiling, tabbing, zoom, and workspace restore behavior as other viewers.
 
 The timeline shows commits with colored branch/merge lanes, commit subjects,
 branch/tag decorations, authors, and local commit times (`8/18/2026 10:13 PM`).
+A commit under a week old shows its age instead (`now`, `5m ago`, `3h ago`,
+`2d ago`; `commit_age`); hover the row for the date. The age is since the
+**commit**, not the push: Git records no push time, and the only trace (the
+remote-tracking ref's reflog) exists only on the PC that pushed. The view
+repaints itself when the soonest visible age is due to change, not on a timer.
 
 Order is `git log --date-order`: a parent never shows above its children, but
 otherwise newest first, so parallel branches interleave by time like other Git

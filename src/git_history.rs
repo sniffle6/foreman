@@ -64,6 +64,8 @@ struct Commit {
     refs: String,
     author: String,
     date: String,
+    /// Committer Unix seconds, for the age shown on recent rows.
+    secs: Option<i64>,
     subject: String,
 }
 #[derive(Debug, PartialEq)]
@@ -364,19 +366,40 @@ fn read_commit(reader: &mut impl BufRead) -> Result<Option<Commit>, String> {
         fields.push(String::from_utf8_lossy(&bytes).into_owned());
     }
     let mut f = fields.into_iter();
+    let (hash, parents, refs, author, secs) = (
+        f.next().unwrap(),
+        f.next().unwrap(),
+        f.next().unwrap(),
+        f.next().unwrap(),
+        f.next().unwrap(),
+    );
     Ok(Some(Commit {
-        hash: f.next().unwrap(),
-        parents: f
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect(),
-        refs: f.next().unwrap(),
-        author: f.next().unwrap(),
-        date: commit_date(&f.next().unwrap(), &chrono::Local),
+        hash,
+        parents: parents.split_whitespace().map(str::to_owned).collect(),
+        refs,
+        author,
+        date: commit_date(&secs, &chrono::Local),
+        secs: secs.trim().parse().ok(),
         subject: f.next().unwrap(),
     }))
+}
+
+/// A week: commits younger than this show their age instead of their date.
+const AGE_FOR: i64 = 7 * 86400;
+
+/// The date column's text for a commit made `age` seconds ago, while it is
+/// recent: `now`, `5m ago`, `3h ago`, `2d ago`, with the seconds until that
+/// text changes (never 0). `None` from a week on, and for a commit dated
+/// ahead of this PC's clock: those rows show the date.
+fn commit_age(age: i64) -> Option<(String, u64)> {
+    let (label, unit) = match age {
+        i64::MIN..0 | AGE_FOR.. => return None,
+        0..60 => return Some(("now".into(), (60 - age) as u64)),
+        60..3600 => (format!("{}m ago", age / 60), 60),
+        3600..86400 => (format!("{}h ago", age / 3600), 3600),
+        _ => (format!("{}d ago", age / 86400), 86400),
+    };
+    Some((label, (unit - age % unit) as u64))
 }
 
 /// Git's `%ct` (committer Unix seconds) as `8/18/2026 10:13 PM` in `tz`.
@@ -1622,6 +1645,10 @@ impl HistoryView {
             .into_iter()
             .fold(0.0, f32::max);
         let mut last = 0;
+        // Ages are against one clock reading per frame; `tick` is the
+        // soonest a painted age goes stale.
+        let now = chrono::Utc::now().timestamp();
+        let mut tick = u64::MAX;
         child.spacing_mut().item_spacing.y = 0.0;
         let mut area = egui::ScrollArea::both()
             .id_salt((base, self.generation))
@@ -1818,27 +1845,36 @@ impl HistoryView {
                             color,
                         );
                 }
+                let age = row.commit.secs.and_then(|t| commit_age(now - t));
                 if cols.date_alpha > 0.0 {
+                    if let Some((_, left)) = &age {
+                        tick = tick.min(*left);
+                    }
                     painter.text(
                         egui::pos2(cols.date.right(), r.center().y),
                         egui::Align2::RIGHT_CENTER,
-                        &row.commit.date,
+                        age.as_ref().map_or(&row.commit.date, |(label, _)| label),
                         font.clone(),
                         th.dim.gamma_multiply(cols.date_alpha),
                     );
                 }
                 response.on_hover_ui(|ui| {
                     ui.label(format!(
-                        "{}\n{}\n{}\n{} · {}",
+                        "{}\n{}\n{}\n{} · {}{}",
                         row.commit.hash,
                         row.commit.subject,
                         row.commit.refs,
                         row.commit.author,
-                        row.commit.date
+                        row.commit.date,
+                        age.map(|(label, _)| format!(" ({label})"))
+                            .unwrap_or_default()
                     ));
                 });
             }
         });
+        if tick != u64::MAX {
+            ui.ctx().request_repaint_after(Duration::from_secs(tick));
+        }
         self.scroll_y = out.state.offset.y;
         if retry_late {
             if self.end {
@@ -1981,6 +2017,21 @@ mod tests {
         assert_eq!(commit_date("1787091180\n", &pst), "8/18/2026 3:13 PM");
         assert_eq!(commit_date("", &utc), "");
     }
+    #[test]
+    fn commit_age_reads_minutes_hours_days_then_gives_way_to_the_date() {
+        let age = |s| commit_age(s).map(|(label, left)| (label.leak() as &str, left));
+        assert_eq!(age(0), Some(("now", 60)));
+        assert_eq!(age(59), Some(("now", 1)));
+        assert_eq!(age(60), Some(("1m ago", 60)));
+        assert_eq!(age(3599), Some(("59m ago", 1)));
+        assert_eq!(age(3600), Some(("1h ago", 3600)));
+        assert_eq!(age(86399), Some(("23h ago", 1)));
+        assert_eq!(age(86400 + 10), Some(("1d ago", 86390)));
+        assert_eq!(age(7 * 86400 - 1), Some(("6d ago", 1)));
+        // A week old, or dated ahead of the clock: the date shows.
+        assert_eq!(age(7 * 86400), None);
+        assert_eq!(age(-1), None);
+    }
     fn commit(hash: &str, parents: &[&str]) -> Commit {
         Commit {
             hash: hash.into(),
@@ -1988,6 +2039,7 @@ mod tests {
             refs: String::new(),
             author: "Author".into(),
             date: "12/23/2026 10:13 PM".into(),
+            secs: None,
             subject: hash.into(),
         }
     }
