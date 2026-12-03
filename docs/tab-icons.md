@@ -36,17 +36,13 @@ which is a plain shell, the way browser favicons tell tabs apart.
   1. **Dispatch argv** — a dispatched terminal remembers its argv
      (`Session.dispatch_argv`, set in `spawn_argv`); `IconKind::from_argv` scans
      it for `claude`/`codex`. Covers `foreman open claude …`.
-  2. **OSC title** — for an agent launched *by hand* (you typed `claude` at a
-     shell prompt), the program sets its terminal title via an OSC escape;
-     foreman captures it (`Listener` → `Session.osc_title`) and
-     `IconKind::from_title` matches it. Works when the program sets a *useful*
-     title — Claude sets `claude`; **Codex sets your username**, so this misses it.
-  3. **Process scan** — `proc::agent_for(root_pid)` walks the OS process tree
+  2. **Process scan** — `proc::agent_for(root_pid)` walks the OS process tree
      under the terminal's shell PID (`Session.root_pid`) and finds an agent
      process there. This catches a hand-typed `codex` (it runs as `node …
-     codex.js`) that the title path can't. Throttled (~1.5 s) and off the render
-     path; the matching core (`detect_agent`) is pure and unit-tested with
-     synthetic process tables.
+     codex.js`) even when Codex sets its title to your username. The scan runs
+     off the render path about every 1.5 seconds.
+  3. **OSC title** — if the scan has no agent, `IconKind::from_title` accepts
+     an agent executable name or absolute path, such as `claude` or `C:\x\claude.EXE`.
   4. **Shell type** — a plain shell falls back to its `Shell`'s glyph.
 
   Each layer reverts cleanly: when the agent exits, its argv/title/process all
@@ -65,13 +61,11 @@ which is a plain shell, the way browser favicons tell tabs apart.
 - **resvg is a real dependency.** Added for SVG rasterization. If a logo ever
   fails to parse, `rasterize` logs and returns a blank icon rather than panicking
   across the egui callback.
-- **OSC title is matched on the file *stem*, not the whole string.** Observed
-  titles are the running program's path/name (`…\claude.EXE`, `claude`; a shell
-  sets its own exe path). Matching the stem avoids a false positive when the user
-  works in a folder literally named `claude code` (which shows up in the prompt,
-  but not in the OSC title). See `from_title`. The process scan reuses the same
-  stem rule on each process's exe name and command-line args, so a script under a
-  `claude`-named folder can't false-positive either.
+- **The icon identifies which provider's state hooks the Session accepts.**
+  Claude can set the OSC title to a conversation summary such as
+  `✳ Codex hooks explanation`. Free-text titles must never select an agent.
+  Matching a provider mentioned in the topic would discard the real agent's
+  Working and Idle events.
 - **Process scan is Windows-only and WSL-blind.** It enumerates *Windows*
   processes (`sysinfo`), so an agent running inside a WSL (`bash`) pane — a
   process in the WSL VM, not Windows — isn't visible; those rely on the OSC title.

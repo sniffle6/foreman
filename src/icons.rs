@@ -195,26 +195,21 @@ impl IconKind {
             .map(|(_, k)| k)
     }
 
-    /// Map a program's OSC window title to an agent icon. Used for a hand-launched
-    /// agent (e.g. `claude` typed at a shell prompt): the program sets its own
-    /// title — observed values are the program's path/name (`…\claude.EXE`,
-    /// `claude`; a shell sets its own exe). We match on the title's *file stem* so
-    /// a folder named "claude" elsewhere in a path can't false-positive (the user
-    /// here works in `H:\claude code\…`).
+    /// Conversation titles can mention any provider. Accept only a program
+    /// name or path, optionally bearing the Windows executable suffix.
     pub fn from_title(title: &str) -> Option<Self> {
-        let stem = std::path::Path::new(title.trim())
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or_else(|| title.trim())
-            .to_ascii_lowercase();
-        if stem.contains("claude") {
-            Some(IconKind::Claude)
-        } else if stem.contains("codex") {
-            Some(IconKind::Codex)
-        } else if stem.contains("grok") {
-            Some(IconKind::Grok)
-        } else {
-            None
+        let title = title.trim();
+        let path = std::path::Path::new(title);
+        // A topic like "Compare Claude/Codex" also ends in a provider name.
+        if title.contains(['/', '\\']) && !(path.is_absolute() || title.starts_with('/')) {
+            return None;
+        }
+        let name = title.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        match name.strip_suffix(".exe").unwrap_or(&name) {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "grok" => Some(Self::Grok),
+            _ => None,
         }
     }
 }
@@ -530,26 +525,25 @@ mod tests {
     }
 
     #[test]
-    fn title_detection_uses_program_stem_not_path() {
-        // Observed real OSC titles.
-        assert_eq!(
-            IconKind::from_title(r"C:\Users\me\.local\bin\claude.EXE"),
-            Some(IconKind::Claude)
-        );
-        assert_eq!(IconKind::from_title("claude"), Some(IconKind::Claude));
-        assert_eq!(
-            IconKind::from_title(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"),
-            None
-        );
-        // A shell sitting in a folder literally named "claude code" must NOT match
-        // — only the title's file stem is considered, not the whole path.
-        assert_eq!(IconKind::from_title(r"H:\claude code\foreman"), None);
-        assert_eq!(IconKind::from_title("codex"), Some(IconKind::Codex));
-        assert_eq!(
-            IconKind::from_title(r"C:\Users\me\.grok\bin\grok.exe"),
-            Some(IconKind::Grok)
-        );
-        assert_eq!(IconKind::from_title("grok"), Some(IconKind::Grok));
+    fn title_detection_requires_an_agent_program_name() {
+        for (title, expected) in [
+            ("claude", Some(IconKind::Claude)),
+            (r"C:\x\claude.EXE", Some(IconKind::Claude)),
+            ("codex", Some(IconKind::Codex)),
+            ("grok", Some(IconKind::Grok)),
+            ("/usr/local/bin/claude", Some(IconKind::Claude)),
+            (r"C:\Users\me\.grok\bin\grok.exe", Some(IconKind::Grok)),
+            (r"H:\claude code\foreman", None),
+            (r"C:\Windows\System32\powershell.exe", None),
+            ("Fix Codex Working State", None),
+            ("Review codex hooks", None),
+            ("Compare Claude/Codex", None),
+            ("talk about claude", None),
+            ("✳ Codex hooks explanation", None),
+            ("grok.md", None),
+        ] {
+            assert_eq!(IconKind::from_title(title), expected, "{title:?}");
+        }
     }
 
     #[test]

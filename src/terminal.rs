@@ -1532,10 +1532,8 @@ impl Session {
 
     /// The icon for this terminal's tab, resolved in priority order:
     /// 1. the dispatched agent's argv (instant, `foreman open claude …`),
-    /// 2. a hand-launched agent recognized from the program's OSC title (instant;
-    ///    works when the program sets a useful title, e.g. Claude),
-    /// 3. a hand-launched agent found in the OS process tree under the shell
-    ///    (throttled; catches agents that set a useless title, e.g. Codex),
+    /// 2. the latest process scan under the shell (also works for username titles),
+    /// 3. an executable OSC title if the scan has no agent (e.g. inside WSL),
     /// 4. otherwise the shell's glyph.
     pub fn icon_kind(&self) -> crate::icons::IconKind {
         if let Some(k) = self
@@ -1545,13 +1543,13 @@ impl Session {
         {
             return k;
         }
+        if let Some(k) = self.root_pid.and_then(crate::proc::agent_for) {
+            return k;
+        }
         if let Some(k) = self
             .osc_title()
             .and_then(|t| crate::icons::IconKind::from_title(&t))
         {
-            return k;
-        }
-        if let Some(k) = self.root_pid.and_then(crate::proc::agent_for) {
             return k;
         }
         crate::icons::IconKind::for_shell(self.shell)
