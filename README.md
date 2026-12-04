@@ -40,12 +40,15 @@ Foreman is built around that problem:
 
 - **Projects are windows, and each one is its own tiling workspace.** A
   project's panes stay together, and three projects fit on one screen.
-- **Every agent reports its state.** The Sessions panel shows `working`,
+- **Agent state at a glance.** The Sessions panel shows `working`,
   `needs you`, `idle` or `done` beside each agent, taken from the agent's own
   lifecycle hooks (Claude Code, Codex and Grok), not guessed from the screen.
 - **Agents can use it too.** Every terminal gets a `foreman` CLI, so an agent
   can open a worker in a new pane, message the other agents, and read their
   screens.
+- **Workers can run on other machines.** Launch an agent over SSH and keep its
+  terminal in the same project as your local agents. Chat, inspect its screen,
+  and review the remote repository without switching desktops.
 - **It's native.** Rust and egui with real Windows PTYs. No Electron, no web
   view. A tool you stare at all day can't lag.
 
@@ -58,6 +61,22 @@ Foreman is built around that problem:
 Type or paste a folder and pick an agent: Claude, Codex, Grok, or a plain
 shell. Recent projects are one keystroke away, the whole screen works from the
 keyboard, and your last workspace layout comes back on the next launch.
+
+## See which agent needs you
+
+![The Sessions panel in Agents view, grouped by project, lists Claude conversations from web-app and data-pipeline beside their terminals.](assets/media/agents.png)
+
+The Sessions panel has two views. **Projects** keeps each project's terminals
+together. **Agents** brings agents from every project into one list, grouped
+by status, project, or agent CLI.
+
+Group by status to put **Needs you** first, followed by **Done**, **Working**,
+and **Idle**. Click an agent to bring its terminal forward, even when its
+project is minimized or its tab is in the background. Agents without a
+confirmed state appear under **No state**.
+
+State labels use the agents' lifecycle hooks; enable them in
+Settings → Agents and trust the hooks when your agent asks.
 
 ## Agents talk to each other
 
@@ -87,6 +106,27 @@ foreman focus --terminal t4
   running and still take `send`, `chat` and `snapshot`.
 - **Nothing to set up.** On first launch foreman installs its skills into
   Claude Code and Codex, so agents find these commands on their own.
+
+## Run agents on another machine
+
+Keep Foreman on your Windows desktop and run workers on another machine over
+SSH. Add the machine in **Settings → Remotes**, choose its project directory,
+and select it in the launcher. Agents can also launch a remote worker:
+
+```powershell
+foreman open --on build-box --title tests -- claude "Run the test suite and report the failures in chat"
+```
+
+`build-box` is a Remote you configured. The process runs there; its terminal
+and membership in your project's chat room stay here. Local and remote agents
+can work in the same project, exchange messages, and report back to you.
+Inspect a remote worker with the same `snapshot` command you use locally.
+Git history, changes, and diffs can open against the remote repository too.
+
+The remote machine needs SSH access, the agent CLI, and `curl`; it does not
+need Foreman installed. Remote state badges currently cover Claude on POSIX
+machines. Other remote agents still have terminals and chat, but no confirmed
+state label. If SSH disconnects, the pane offers an explicit reconnect.
 
 ## A board the agents work from
 
@@ -140,8 +180,6 @@ search with `Ctrl+F`, and drag-to-select with ordinary copy and paste.
 
 ## Also in the box
 
-- **Remote sessions.** Run an agent on another machine over SSH. The pane and
-  its chat membership stay on your desktop.
 - **Themes.** Every color is editable live, including the terminal palette.
   Save as many themes as you like.
 - **Image viewer.** `foreman view shot.png` opens an image as a normal window
