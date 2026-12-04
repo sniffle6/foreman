@@ -119,6 +119,13 @@ and the landing site for future agent-state badges.
   layout with panel bounds before drawing the amber rectangle. Release uses
   the same resolver through `Act::Drop`, against current state. Panel tab
   merges have no hint and leave the dragged window floating.
+- **Font zoom scales the expanded layouts only.** Rows, chips, the mode
+  switch and the update chip multiply their px by the shared font zoom
+  (`ViewScale`), so the px figures in this doc are at default zoom. The
+  collapsed rails and the dock extents (`RAIL_W`, `PANEL_W`, the caps, the
+  saved `panel_width`) do not: the wm lays those out, and a rail has no text.
+  The tab-overflow list in `wm.rs` shares the attention badge and passes
+  scale 1.0.
 - **Horizontal mode:** when the panel's content rect is wider than tall
   (bottom/top dock), `PanelView::show` flows content left-to-right. Derived
   per-frame from the rect — no new state, no persistence; move the leaf back

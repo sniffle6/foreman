@@ -10799,7 +10799,7 @@ fn show_tab_overflow(
                 .layout_no_wrap(tabs[ti].title.clone(), font.clone(), th.text)
                 .size()
                 .x;
-            text_dx + title_w + 12.0 + crate::panel::attention_badge_w(agent, bell)
+            text_dx + title_w + 12.0 + crate::panel::attention_badge_w(agent, bell, 1.0)
         })
         .fold(0.0f32, f32::max)
         .clamp(180.0, 320.0);
@@ -10878,7 +10878,7 @@ fn show_tab_overflow(
                 let (agent, bell) = cue(tab);
                 let text_x = row.min.x + text_dx;
                 let avail =
-                    (row.max.x - 8.0 - crate::panel::attention_badge_w(agent, bell) - text_x)
+                    (row.max.x - 8.0 - crate::panel::attention_badge_w(agent, bell, 1.0) - text_x)
                         .max(0.0);
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     tab.title.clone(),
@@ -10889,7 +10889,7 @@ fn show_tab_overflow(
                 let galley = mp.layout_job(job);
                 let text_pos = egui::pos2(text_x, row.center().y - galley.size().y / 2.0);
                 mp.galley(text_pos, galley, th.text);
-                crate::panel::paint_attention_badge(mui, mp, row, agent, bell);
+                crate::panel::paint_attention_badge(mui, mp, row, agent, bell, 1.0);
                 if resp.clicked() {
                     outcome = OvfOutcome::Pick(ti);
                 }

@@ -288,17 +288,18 @@ pub fn toggle_folder(collapsed: &mut HashSet<u64>, uid: u64) -> bool {
 }
 
 /// Vertical-list content height: each project contributes its header row,
-/// its tab rows unless that folder is collapsed, and a 4px group gap.
+/// its tab rows unless that folder is collapsed, and a group gap.
 pub fn vertical_content_height(
     projects: &[(u64, usize)],
     collapsed: &HashSet<u64>,
     row_h: f32,
+    gap: f32,
 ) -> f32 {
-    4.0 + projects
+    gap + projects
         .iter()
         .map(|(uid, n_tabs)| {
             let kids = if collapsed.contains(uid) { 0 } else { *n_tabs };
-            row_h * (1.0 + kids as f32) + 4.0
+            row_h * (1.0 + kids as f32) + gap
         })
         .sum::<f32>()
 }
@@ -593,13 +594,15 @@ impl PanelView {
         // row layout never overlaps the chip — every expanded painter below
         // must take `body`, not `rect`.
         const UPDATE_CHIP_H: f32 = 26.0;
+        let z = zoom(ui);
+        let update_chip_h = UPDATE_CHIP_H * z;
         let mut body = rect;
         if !self.collapsed && self.model.update.is_some() {
             let footer = egui::Rect::from_min_max(
-                egui::pos2(rect.min.x, rect.max.y - UPDATE_CHIP_H),
+                egui::pos2(rect.min.x, rect.max.y - update_chip_h),
                 rect.max,
             );
-            body.max.y -= UPDATE_CHIP_H;
+            body.max.y -= update_chip_h;
             let chip = self.model.update.clone().unwrap();
             self.paint_update_chip(ui, footer, base, &chip);
         }
@@ -620,7 +623,7 @@ impl PanelView {
             } else {
                 self.paint_rail(ui, rect, base);
             }
-        } else if horizontal && rect.height() < STRIP_H {
+        } else if horizontal && rect.height() < STRIP_H * z {
             self.paint_strip(ui, body, base);
         } else if self.mode == PanelMode::Agents {
             let body = self.paint_mode_switch(ui, body, base, state_gate, horizontal);
@@ -632,7 +635,8 @@ impl PanelView {
             self.paint_columns(ui, body, base);
         } else {
             let body = self.paint_mode_switch(ui, body, base, state_gate, false);
-            let row_h = 22.0;
+            let row_h = 22.0 * z;
+            let gap = 4.0 * z;
             // Entry clamp: `scroll` may carry a large x-offset back from a wide
             // horizontal dock; without it every row paints above the rect (panel
             // looks empty) until the first wheel tick re-clamps.
@@ -642,13 +646,13 @@ impl PanelView {
                 .iter()
                 .map(|p| (p.uid, p.tabs.len()))
                 .collect();
-            let content_h = vertical_content_height(&heights, &self.collapsed_folders, row_h);
+            let content_h = vertical_content_height(&heights, &self.collapsed_folders, row_h, gap);
             let scrollbar = self.prepare_scrollbar(ui, body, base, ScrollAxis::Vertical, content_h);
             let mut rows_rect = body;
             if let Some(s) = &scrollbar {
                 rows_rect.max.x = (s.band.min.x - 2.0).max(rows_rect.min.x);
             }
-            let mut y = body.min.y + 4.0 - self.scroll;
+            let mut y = body.min.y + gap - self.scroll;
 
             // Collect paint specs first so we can mutate self (click/hover) without
             // holding a borrow on model.
@@ -656,8 +660,8 @@ impl PanelView {
             for (pi, proj) in self.model.projects.iter().enumerate() {
                 let folded = self.collapsed_folders.contains(&proj.uid);
                 let row = egui::Rect::from_min_size(
-                    egui::pos2(rows_rect.min.x + 4.0, y),
-                    egui::vec2((rows_rect.width() - 8.0).max(0.0), row_h),
+                    egui::pos2(rows_rect.min.x + gap, y),
+                    egui::vec2((rows_rect.width() - 2.0 * gap).max(0.0), row_h),
                 );
                 if row_visible(row, rows_rect) {
                     specs.push((
@@ -688,14 +692,14 @@ impl PanelView {
                 y += row_h;
 
                 if folded {
-                    y += 4.0;
+                    y += gap;
                     continue;
                 }
 
                 for (ti, t) in proj.tabs.iter().enumerate() {
                     let row = egui::Rect::from_min_size(
-                        egui::pos2(rows_rect.min.x + 16.0, y),
-                        egui::vec2((rows_rect.width() - 20.0).max(0.0), row_h),
+                        egui::pos2(rows_rect.min.x + 16.0 * z, y),
+                        egui::vec2((rows_rect.width() - 20.0 * z).max(0.0), row_h),
                     );
                     if row_visible(row, rows_rect) {
                         specs.push((
@@ -725,7 +729,7 @@ impl PanelView {
                     }
                     y += row_h;
                 }
-                y += 4.0;
+                y += gap;
             }
 
             // Drag target: same-scope rows only, resolved by Y midpoint.
@@ -955,8 +959,9 @@ impl PanelView {
         chip: &UpdateChip,
     ) {
         let th = crate::theme::live(ui.ctx());
+        let z = zoom(ui);
         let p = ui.painter();
-        let rect = footer.shrink2(egui::vec2(6.0, 3.0));
+        let rect = footer.shrink2(egui::vec2(6.0, 3.0) * z);
         let id = base.with("update-chip");
         let resp = ui.interact(rect, id, egui::Sense::click());
         if resp.hovered() {
@@ -976,8 +981,11 @@ impl PanelView {
         } else {
             th.dim
         };
-        let galley = p.layout_no_wrap(text, egui::FontId::proportional(12.0), col);
-        let pos = egui::pos2(rect.min.x + 6.0, rect.center().y - galley.size().y / 2.0);
+        let galley = p.layout_no_wrap(text, egui::FontId::proportional(12.0 * z), col);
+        let pos = egui::pos2(
+            rect.min.x + 6.0 * z,
+            rect.center().y - galley.size().y / 2.0,
+        );
         p.galley(pos, galley, col);
         if resp.clicked() {
             self.update_click = true;
@@ -1148,10 +1156,13 @@ impl PanelView {
         let th = crate::theme::live(ui.ctx());
         let bell_gate = crate::terminal::bell_enabled(ui.ctx());
         let state_gate = crate::config::live(ui.ctx()).agent_state_badges;
-        let row_h = 22.0;
-        let gap = 9.0; // pad + hairline + pad between groups
+        let z = zoom(ui);
+        let row_h = 22.0 * z;
+        let group_w = GROUP_W * z;
+        let pad = 4.0 * z;
+        let gap = 9.0 * z; // pad + hairline + pad between groups
         let n = self.model.projects.len();
-        let content_w = n as f32 * GROUP_W + n.saturating_sub(1) as f32 * gap + 8.0;
+        let content_w = n as f32 * group_w + n.saturating_sub(1) as f32 * gap + 2.0 * pad;
         let scrollbar = self.prepare_scrollbar(ui, rect, base, ScrollAxis::Horizontal, content_w);
         let mut content_rect = rect;
         if let Some(s) = &scrollbar {
@@ -1160,24 +1171,24 @@ impl PanelView {
 
         let mut specs: Vec<(egui::Rect, egui::Rect, egui::Id, RowPaintOwned)> = Vec::new();
         let mut dividers: Vec<f32> = Vec::new();
-        let mut x = rect.min.x + 4.0 - self.scroll;
+        let mut x = rect.min.x + pad - self.scroll;
         for (pi, proj) in self.model.projects.iter().enumerate() {
             let folded = self.collapsed_folders.contains(&proj.uid);
             let group = egui::Rect::from_min_size(
                 egui::pos2(x, content_rect.min.y),
-                egui::vec2(GROUP_W, content_rect.height()),
+                egui::vec2(group_w, content_rect.height()),
             );
             if pi + 1 < n {
                 dividers.push(group.max.x + gap * 0.5);
             }
-            x += GROUP_W + gap;
+            x += group_w + gap;
             if group.max.x < content_rect.min.x || group.min.x > content_rect.max.x {
                 continue; // scrolled out of view: no paint, no interact
             }
             let clip = group.intersect(content_rect);
-            let mut y = content_rect.min.y + 4.0;
+            let mut y = content_rect.min.y + pad;
             let row =
-                egui::Rect::from_min_size(egui::pos2(group.min.x, y), egui::vec2(GROUP_W, row_h));
+                egui::Rect::from_min_size(egui::pos2(group.min.x, y), egui::vec2(group_w, row_h));
             specs.push((
                 row,
                 clip,
@@ -1212,8 +1223,8 @@ impl PanelView {
                     break; // below the panel: clipped, never interactive
                 }
                 let row = egui::Rect::from_min_size(
-                    egui::pos2(group.min.x + 12.0, y),
-                    egui::vec2(GROUP_W - 12.0, row_h),
+                    egui::pos2(group.min.x + 12.0 * z, y),
+                    egui::vec2(group_w - 12.0 * z, row_h),
                 );
                 specs.push((
                     row,
@@ -1311,8 +1322,8 @@ impl PanelView {
         for dx in dividers {
             p.line_segment(
                 [
-                    egui::pos2(dx, content_rect.min.y + 4.0),
-                    egui::pos2(dx, content_rect.max.y - 4.0),
+                    egui::pos2(dx, content_rect.min.y + pad),
+                    egui::pos2(dx, content_rect.max.y - pad),
                 ],
                 egui::Stroke::new(1.0, th.border.gamma_multiply(0.6)),
             );
@@ -1351,21 +1362,22 @@ impl PanelView {
         }
         let bell_gate = crate::terminal::bell_enabled(ui.ctx());
         let p = ui.painter_at(rect);
-        let chip_h = 24.0;
-        let pad = 10.0;
-        let icon_w = 14.0;
-        let text_gap = 6.0;
-        let chip_gap = 4.0;
+        let z = zoom(ui);
+        let chip_h = 24.0 * z;
+        let pad = 10.0 * z;
+        let icon_w = 14.0 * z;
+        let text_gap = 6.0 * z;
+        let chip_gap = 4.0 * z;
 
         // Pass 1: measure. Galleys use the placeholder color so hover can
         // recolor them at paint time.
         let layout = |title: &str| {
             let mut job = egui::text::LayoutJob::simple_singleline(
                 title.to_string(),
-                egui::FontId::proportional(12.0),
+                egui::FontId::proportional(12.0 * z),
                 egui::Color32::PLACEHOLDER,
             );
-            job.wrap = egui::text::TextWrapping::truncate_at_width(CHIP_LABEL_W);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(CHIP_LABEL_W * z);
             p.layout_job(job)
         };
         let mut chips: Vec<Chip> = Vec::new();
@@ -1417,10 +1429,10 @@ impl PanelView {
                 });
             }
         }
-        let content_w: f32 = 16.0
+        let content_w: f32 = 16.0 * z
             + chips
                 .iter()
-                .map(|c| c.w + chip_gap + if c.div_before { 9.0 } else { 0.0 })
+                .map(|c| c.w + chip_gap + if c.div_before { 9.0 * z } else { 0.0 })
                 .sum::<f32>();
         let scrollbar = self.prepare_scrollbar(ui, rect, base, ScrollAxis::Horizontal, content_w);
         let mut content_rect = rect;
@@ -1434,16 +1446,16 @@ impl PanelView {
         // pass below can resolve insertion against final X positions before
         // any chip is interacted with or painted.
         let cy = content_rect.center().y;
-        let mut x = content_rect.min.x + 8.0 - self.scroll;
+        let mut x = content_rect.min.x + 8.0 * z - self.scroll;
         let mut placed: Vec<(egui::Rect, Chip)> = Vec::new();
         for chip in chips {
             if chip.div_before {
-                x += 4.0;
+                x += 4.0 * z;
                 p.line_segment(
-                    [egui::pos2(x, cy - 8.0), egui::pos2(x, cy + 8.0)],
+                    [egui::pos2(x, cy - 8.0 * z), egui::pos2(x, cy + 8.0 * z)],
                     egui::Stroke::new(1.0, th.border.gamma_multiply(0.8)),
                 );
-                x += 5.0;
+                x += 5.0 * z;
             }
             let chip_rect = egui::Rect::from_min_size(
                 egui::pos2(x, cy - chip_h / 2.0),
@@ -1509,7 +1521,7 @@ impl PanelView {
             if let Some(dr) = &chip.drag_ref
                 && resp.drag_started()
             {
-                let folder_r = egui::Rect::from_center_size(icon_c, egui::vec2(16.0, 16.0));
+                let folder_r = egui::Rect::from_center_size(icon_c, egui::vec2(16.0, 16.0) * z);
                 let from_folder = chip.folder_collapsed.is_some()
                     && ui
                         .ctx()
@@ -1532,8 +1544,8 @@ impl PanelView {
             if chip.focused {
                 p.rect_filled(
                     egui::Rect::from_min_size(
-                        egui::pos2(chip_rect.min.x, chip_rect.min.y + 4.0),
-                        egui::vec2(2.0, chip_h - 8.0),
+                        egui::pos2(chip_rect.min.x, chip_rect.min.y + 4.0 * z),
+                        egui::vec2(2.0, chip_h - 8.0 * z),
                     ),
                     0.0,
                     th.border_focus,
@@ -1557,10 +1569,18 @@ impl PanelView {
                     } else {
                         crate::icons::IconKind::Folder.tint()
                     };
-                    paint_icon(ui, &p, icon_c, 12.0, crate::icons::IconKind::Folder, tint);
+                    paint_icon(
+                        ui,
+                        &p,
+                        icon_c,
+                        12.0 * z,
+                        crate::icons::IconKind::Folder,
+                        tint,
+                    );
                     if let Some(folded) = chip.folder_collapsed {
-                        paint_folder_disclosure(&p, icon_c, folded, tint);
-                        let icon_r = egui::Rect::from_center_size(icon_c, egui::vec2(16.0, 16.0));
+                        paint_folder_disclosure(&p, icon_c, folded, tint, z);
+                        let icon_r =
+                            egui::Rect::from_center_size(icon_c, egui::vec2(16.0, 16.0) * z);
                         let folder_resp = ui
                             .interact(
                                 icon_r.intersect(content_rect),
@@ -1583,7 +1603,7 @@ impl PanelView {
                 }
                 Some(RowKind::Terminal(k)) => {
                     let tint = if chip.dim { th.dim } else { k.tint() };
-                    paint_icon(ui, &p, icon_c, 12.0, k, tint);
+                    paint_icon(ui, &p, icon_c, 12.0 * z, k, tint);
                     let backing = if chip.focused || over {
                         th.sel_bg
                     } else {
@@ -1592,13 +1612,13 @@ impl PanelView {
                     if let Some(remote) = &chip.remote {
                         let globe = if chip.dim { th.dim } else { th.text };
                         globe_tip = Some((
-                            paint_globe(ui, &p, icon_c, 12.0, globe, backing),
+                            paint_globe(ui, &p, icon_c, 12.0 * z, globe, backing),
                             remote.clone(),
                             chip.disconnected,
                         ));
                     }
                     if chip.disconnected {
-                        paint_down(ui, &p, icon_c, 12.0, th.danger, backing);
+                        paint_down(ui, &p, icon_c, 12.0 * z, th.danger, backing);
                     }
                 }
                 Some(RowKind::Chat) => {
@@ -1606,11 +1626,11 @@ impl PanelView {
                         icon_c,
                         egui::Align2::CENTER_CENTER,
                         "§",
-                        egui::FontId::proportional(12.0),
+                        egui::FontId::proportional(12.0 * z),
                         col,
                     );
                 }
-                Some(RowKind::Image) => paint_image_glyph(&p, icon_c, col),
+                Some(RowKind::Image) => paint_image_glyph(&p, icon_c, col, z),
             }
             // Full-title tooltip when the chip label was … truncated
             // (suppressed while a reorder drag is live). The layout job keeps
@@ -1626,8 +1646,8 @@ impl PanelView {
             // Pulsing bell dot on the ringing terminal's chip corner.
             if chip.bell {
                 p.circle_filled(
-                    egui::pos2(chip_rect.max.x - 4.0, chip_rect.min.y + 4.0),
-                    3.0,
+                    egui::pos2(chip_rect.max.x - 4.0 * z, chip_rect.min.y + 4.0 * z),
+                    3.0 * z,
                     bell_pulse(
                         ui.input(|i| i.time),
                         crate::config::live(ui.ctx()).bell_period as f64,
@@ -1814,7 +1834,10 @@ impl PanelView {
         const SWITCH_H: f32 = 22.0;
         const GUTTER_LINE_H: f32 = 16.0;
         let th = crate::theme::live(ui.ctx());
-        let font = egui::FontId::proportional(11.0);
+        let z = zoom(ui);
+        let switch_h = SWITCH_H * z;
+        let gutter_line_h = GUTTER_LINE_H * z;
+        let font = egui::FontId::proportional(11.0 * z);
         let measure = |ui: &egui::Ui, s: &str| {
             ui.painter()
                 .layout_no_wrap(s.to_owned(), font.clone(), th.dim)
@@ -1828,39 +1851,39 @@ impl PanelView {
             measure(ui, &sort_text),
         );
         // Text inset inside a hit rect; the gutter leaves room for its marker.
-        let pad = if horizontal { 10.0 } else { 4.0 };
+        let pad = z * if horizontal { 10.0 } else { 4.0 };
         let (band, hits) = if horizontal {
             // Sized for the widest sort label so cycling never moves the body.
-            let w = wp.max(wa).max(measure(ui, "by project")) + pad + 12.0;
+            let w = wp.max(wa).max(measure(ui, "by project")) + pad + 12.0 * z;
             let band = egui::Rect::from_min_max(
                 body.min,
                 egui::pos2((body.min.x + w).min(body.max.x), body.max.y),
             );
             let line = |i: usize| {
                 egui::Rect::from_min_size(
-                    egui::pos2(band.min.x, band.min.y + 2.0 + i as f32 * GUTTER_LINE_H),
-                    egui::vec2(band.width(), GUTTER_LINE_H),
+                    egui::pos2(band.min.x, band.min.y + 2.0 * z + i as f32 * gutter_line_h),
+                    egui::vec2(band.width(), gutter_line_h),
                 )
             };
             (band, [line(0), line(1), line(2)])
         } else {
             let band = egui::Rect::from_min_max(
                 body.min,
-                egui::pos2(body.max.x, (body.min.y + SWITCH_H).min(body.max.y)),
+                egui::pos2(body.max.x, (body.min.y + switch_h).min(body.max.y)),
             );
             let at = |x: f32, w: f32| {
                 egui::Rect::from_min_size(
                     egui::pos2(x, band.min.y),
-                    egui::vec2(w + 8.0, band.height()),
+                    egui::vec2(w + 8.0 * z, band.height()),
                 )
             };
-            let x0 = band.min.x + 4.0;
+            let x0 = band.min.x + 4.0 * z;
             (
                 band,
                 [
                     at(x0, wp),
-                    at(x0 + wp + 14.0, wa),
-                    at(band.max.x - 12.0 - ws, ws),
+                    at(x0 + wp + 14.0 * z, wa),
+                    at(band.max.x - 12.0 * z - ws, ws),
                 ],
             )
         };
@@ -1899,8 +1922,8 @@ impl PanelView {
             if on {
                 let mark = if horizontal {
                     [
-                        egui::pos2(hit.min.x + 5.0, hit.min.y + 3.0),
-                        egui::pos2(hit.min.x + 5.0, hit.max.y - 3.0),
+                        egui::pos2(hit.min.x + 5.0 * z, hit.min.y + 3.0 * z),
+                        egui::pos2(hit.min.x + 5.0 * z, hit.max.y - 3.0 * z),
                     ]
                 } else {
                     [
@@ -1911,7 +1934,11 @@ impl PanelView {
                 p.line_segment(mark, egui::Stroke::new(1.5, th.border_focus));
             }
             if mode == PanelMode::Agents && needs_you {
-                p.circle_filled(egui::pos2(x + w + 6.0, hit.center().y), 2.5, th.bell);
+                p.circle_filled(
+                    egui::pos2(x + w + 6.0 * z, hit.center().y),
+                    2.5 * z,
+                    th.bell,
+                );
             }
             if resp.clicked() && !on {
                 self.mode = mode;
@@ -1919,7 +1946,7 @@ impl PanelView {
             }
         }
         // A side dock too narrow for both drops the sort control, not the modes.
-        let sort_fits = horizontal || hits[2].min.x >= hits[1].max.x + 6.0;
+        let sort_fits = horizontal || hits[2].min.x >= hits[1].max.x + 6.0 * z;
         if self.mode == PanelMode::Agents && sort_fits {
             let hit = hits[2];
             let resp = ui
@@ -1972,10 +1999,14 @@ impl PanelView {
     ) {
         const HEAD_H: f32 = 20.0;
         let th = crate::theme::live(ui.ctx());
-        let row_h = 22.0;
+        let z = zoom(ui);
+        let row_h = 22.0 * z;
+        let head_h = HEAD_H * z;
+        let pad = 4.0 * z;
+        let group_w = GROUP_W * z;
         let sort = self.agent_sort;
         let sections = agent_sections(&self.model, state_gate, sort);
-        let small = egui::FontId::proportional(10.0);
+        let small = egui::FontId::proportional(10.0 * z);
 
         let mut body = body;
         let hint = if !state_gate {
@@ -1987,13 +2018,13 @@ impl PanelView {
         };
         if let Some(text) = hint {
             ui.painter_at(body).text(
-                egui::pos2(body.min.x + 8.0, body.min.y + 2.0 + HEAD_H / 2.0),
+                egui::pos2(body.min.x + 2.0 * pad, body.min.y + 2.0 * z + head_h / 2.0),
                 egui::Align2::LEFT_CENTER,
                 text,
                 small.clone(),
                 th.dim,
             );
-            body.min.y = (body.min.y + HEAD_H).min(body.max.y);
+            body.min.y = (body.min.y + head_h).min(body.max.y);
         }
 
         // Place headers and rows in content space; the scroll offset is
@@ -2007,46 +2038,49 @@ impl PanelView {
             // on the height, and whether a bar shows depends on the columns.
             let band = crate::geom::scrollbar_track_rect(body, axis);
             clip.max.y = (band.min.y - 2.0).max(clip.min.y);
-            let gap = 9.0; // pad + hairline + pad between sections
-            let per_col = (((clip.height() - 4.0 - HEAD_H) / row_h).floor() as usize).max(1);
-            let mut x = body.min.x + 4.0;
+            let gap = 9.0 * z; // pad + hairline + pad between sections
+            let per_col = (((clip.height() - pad - head_h) / row_h).floor() as usize).max(1);
+            let mut x = body.min.x + pad;
             for (si, section) in sections.iter().enumerate() {
                 if si > 0 {
                     dividers.push(x - gap * 0.5);
                 }
                 heads.push((
-                    egui::pos2(x + 4.0, clip.min.y + 4.0 + HEAD_H / 2.0),
+                    egui::pos2(x + pad, clip.min.y + pad + head_h / 2.0),
                     section,
                 ));
                 for (i, &at) in section.rows.iter().enumerate() {
                     let cell = egui::Rect::from_min_size(
                         egui::pos2(
-                            x + (i / per_col) as f32 * GROUP_W,
-                            clip.min.y + 4.0 + HEAD_H + (i % per_col) as f32 * row_h,
+                            x + (i / per_col) as f32 * group_w,
+                            clip.min.y + pad + head_h + (i % per_col) as f32 * row_h,
                         ),
-                        egui::vec2(GROUP_W, row_h),
+                        egui::vec2(group_w, row_h),
                     );
                     cells.push((cell, at));
                 }
-                x += section.rows.len().div_ceil(per_col) as f32 * GROUP_W + gap;
+                x += section.rows.len().div_ceil(per_col) as f32 * group_w + gap;
             }
-            x - gap + 4.0 - body.min.x
+            x - gap + pad - body.min.x
         } else {
-            let mut y = body.min.y + 4.0;
+            let mut y = body.min.y + pad;
             for section in &sections {
-                heads.push((egui::pos2(body.min.x + 8.0, y + HEAD_H / 2.0), section));
-                y += HEAD_H;
+                heads.push((
+                    egui::pos2(body.min.x + 2.0 * pad, y + head_h / 2.0),
+                    section,
+                ));
+                y += head_h;
                 for &at in &section.rows {
                     cells.push((
                         egui::Rect::from_min_size(
-                            egui::pos2(body.min.x + 4.0, y),
-                            egui::vec2((body.width() - 8.0).max(0.0), row_h),
+                            egui::pos2(body.min.x + pad, y),
+                            egui::vec2((body.width() - 2.0 * pad).max(0.0), row_h),
                         ),
                         at,
                     ));
                     y += row_h;
                 }
-                y += 4.0;
+                y += pad;
             }
             y - body.min.y
         };
@@ -2058,7 +2092,7 @@ impl PanelView {
                     // The bar takes a strip off the rows' right edge.
                     clip.max.x = (s.band.min.x - 2.0).max(clip.min.x);
                     for (cell, _) in &mut cells {
-                        cell.max.x = cell.max.x.min(clip.max.x - 4.0).max(cell.min.x);
+                        cell.max.x = cell.max.x.min(clip.max.x - pad).max(cell.min.x);
                     }
                 }
                 egui::vec2(0.0, -self.scroll)
@@ -2078,8 +2112,8 @@ impl PanelView {
         for x in dividers {
             p.line_segment(
                 [
-                    egui::pos2(x + shift.x, clip.min.y + 4.0),
-                    egui::pos2(x + shift.x, clip.max.y - 4.0),
+                    egui::pos2(x + shift.x, clip.min.y + pad),
+                    egui::pos2(x + shift.x, clip.max.y - pad),
                 ],
                 egui::Stroke::new(1.0, th.border.gamma_multiply(0.6)),
             );
@@ -2175,6 +2209,7 @@ impl PanelView {
         axis: ScrollAxis,
     ) {
         let th = crate::theme::live(ui.ctx());
+        let z = zoom(ui);
         let p = ui.painter().with_clip_rect(clip);
         // Paint may use the full row and rely on the painter clip, but input
         // must use the clipped rect too. Horizontal columns can end on a
@@ -2185,8 +2220,8 @@ impl PanelView {
             egui::Sense::click()
         };
         let resp = ui.interact(row.intersect(clip), id, sense);
-        let icon_c = egui::pos2(row.min.x + 9.0, row.center().y);
-        let folder_hit_rect = egui::Rect::from_center_size(icon_c, egui::vec2(16.0, 16.0));
+        let icon_c = egui::pos2(row.min.x + 9.0 * z, row.center().y);
+        let folder_hit_rect = egui::Rect::from_center_size(icon_c, egui::vec2(16.0, 16.0) * z);
         if let Some(dr) = &rp.drag_ref
             && resp.drag_started()
         {
@@ -2219,8 +2254,8 @@ impl PanelView {
         if rp.focused {
             p.rect_filled(
                 egui::Rect::from_min_size(
-                    egui::pos2(row.min.x, row.min.y + 4.0),
-                    egui::vec2(2.0, row.height() - 8.0),
+                    egui::pos2(row.min.x, row.min.y + 4.0 * z),
+                    egui::vec2(2.0, row.height() - 8.0 * z),
                 ),
                 0.0,
                 th.border_focus,
@@ -2247,9 +2282,16 @@ impl PanelView {
                 } else {
                     crate::icons::IconKind::Folder.tint()
                 };
-                paint_icon(ui, &p, icon_c, 12.0, crate::icons::IconKind::Folder, tint);
+                paint_icon(
+                    ui,
+                    &p,
+                    icon_c,
+                    12.0 * z,
+                    crate::icons::IconKind::Folder,
+                    tint,
+                );
                 if let Some(folded) = rp.folder_collapsed {
-                    paint_folder_disclosure(&p, icon_c, folded, tint);
+                    paint_folder_disclosure(&p, icon_c, folded, tint, z);
                     let folder_resp = ui
                         .interact(
                             folder_hit_rect.intersect(clip),
@@ -2273,18 +2315,18 @@ impl PanelView {
             Some(RowKind::Terminal(k)) => {
                 let dim = rp.minimized || rp.background_tab || rp.exited;
                 let tint = if dim { th.dim } else { k.tint() };
-                paint_icon(ui, &p, icon_c, 12.0, k, tint);
+                paint_icon(ui, &p, icon_c, 12.0 * z, k, tint);
                 let backing = if rp.focused || over { th.sel_bg } else { th.bg };
                 if let Some(remote) = &rp.remote {
                     let globe = if dim { th.dim } else { th.text };
                     globe_tip = Some((
-                        paint_globe(ui, &p, icon_c, 12.0, globe, backing),
+                        paint_globe(ui, &p, icon_c, 12.0 * z, globe, backing),
                         remote.clone(),
                         rp.disconnected,
                     ));
                 }
                 if rp.disconnected {
-                    paint_down(ui, &p, icon_c, 12.0, th.danger, backing);
+                    paint_down(ui, &p, icon_c, 12.0 * z, th.danger, backing);
                 }
             }
             Some(RowKind::Chat) => {
@@ -2292,21 +2334,21 @@ impl PanelView {
                     icon_c,
                     egui::Align2::CENTER_CENTER,
                     "§",
-                    egui::FontId::proportional(12.0),
+                    egui::FontId::proportional(12.0 * z),
                     col,
                 );
             }
-            Some(RowKind::Image) => paint_image_glyph(&p, icon_c, col),
+            Some(RowKind::Image) => paint_image_glyph(&p, icon_c, col, z),
         }
 
         // Title, truncated with … to the space left of the buttons/labels.
-        let font = egui::FontId::proportional(if rp.project_row { 12.5 } else { 12.0 });
-        let text_x = row.min.x + 20.0;
-        let badge_w = attention_badge_w(rp.agent, rp.bell);
+        let font = egui::FontId::proportional(z * if rp.project_row { 12.5 } else { 12.0 });
+        let text_x = row.min.x + 20.0 * z;
+        let badge_w = attention_badge_w(rp.agent, rp.bell, z);
         let suffix = rp.suffix.as_ref().filter(|_| !over).map(|s| {
             let mut job = egui::text::LayoutJob::simple_singleline(
                 s.clone(),
-                egui::FontId::proportional(10.0),
+                egui::FontId::proportional(10.0 * z),
                 th.dim,
             );
             // Sharing the slot with a state label leaves it less room.
@@ -2315,17 +2357,17 @@ impl PanelView {
             p.layout_job(job)
         });
         let reserve = if over && rp.project_row {
-            54.0 // add + min + close buttons
+            54.0 * z // add + min + close buttons
         } else if over {
-            38.0 // min + close buttons
+            38.0 * z // min + close buttons
         } else if let Some(g) = &suffix {
-            g.size().x + 14.0 + badge_w
+            g.size().x + 14.0 * z + badge_w
         } else if badge_w > 0.0 {
             badge_w
         } else if rp.minimized || rp.background_tab {
-            26.0 // "min"/"tab" label
+            26.0 * z // "min"/"tab" label
         } else {
-            6.0
+            6.0 * z
         };
         let avail = (row.max.x - reserve - text_x).max(0.0);
         let mut job = egui::text::LayoutJob::simple_singleline(rp.title.clone(), font, col);
@@ -2353,10 +2395,10 @@ impl PanelView {
         let mut plus_clicked = false;
         if over {
             let btn_y = row.center().y;
-            let min_c = egui::pos2(row.max.x - 26.0, btn_y);
-            let close_c = egui::pos2(row.max.x - 10.0, btn_y);
-            let min_r = egui::Rect::from_center_size(min_c, egui::vec2(16.0, 16.0));
-            let close_r = egui::Rect::from_center_size(close_c, egui::vec2(16.0, 16.0));
+            let min_c = egui::pos2(row.max.x - 26.0 * z, btn_y);
+            let close_c = egui::pos2(row.max.x - 10.0 * z, btn_y);
+            let min_r = egui::Rect::from_center_size(min_c, egui::vec2(16.0, 16.0) * z);
+            let close_r = egui::Rect::from_center_size(close_c, egui::vec2(16.0, 16.0) * z);
             let min_resp = ui.interact(min_r.intersect(clip), id.with("min"), egui::Sense::click());
             let close_resp = ui.interact(
                 close_r.intersect(clip),
@@ -2367,7 +2409,7 @@ impl PanelView {
                 min_c,
                 egui::Align2::CENTER_CENTER,
                 if rp.minimized { "□" } else { "–" },
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(11.0 * z),
                 if min_resp.hovered() { th.text } else { th.dim },
             );
             if close_resp.hovered() {
@@ -2377,7 +2419,7 @@ impl PanelView {
                 close_c,
                 egui::Align2::CENTER_CENTER,
                 "×",
-                egui::FontId::proportional(12.0),
+                egui::FontId::proportional(12.0 * z),
                 if close_resp.hovered() {
                     th.text
                 } else {
@@ -2401,11 +2443,11 @@ impl PanelView {
             // this project without going through its titlebar. Drawn as
             // strokes like the wm header `+` (same glyph, smaller).
             if rp.project_row {
-                let add_c = egui::pos2(row.max.x - 42.0, btn_y);
-                let add_r = egui::Rect::from_center_size(add_c, egui::vec2(16.0, 16.0));
+                let add_c = egui::pos2(row.max.x - 42.0 * z, btn_y);
+                let add_r = egui::Rect::from_center_size(add_c, egui::vec2(16.0, 16.0) * z);
                 let add_resp =
                     ui.interact(add_r.intersect(clip), id.with("add"), egui::Sense::click());
-                let s = 3.5;
+                let s = 3.5 * z;
                 let stroke =
                     egui::Stroke::new(1.3, if add_resp.hovered() { th.text } else { th.dim });
                 p.line_segment(
@@ -2430,27 +2472,27 @@ impl PanelView {
             }
         } else if let Some(g) = suffix {
             let at = egui::pos2(
-                row.max.x - 8.0 - badge_w - g.size().x,
+                row.max.x - 8.0 * z - badge_w - g.size().x,
                 row.center().y - g.size().y / 2.0,
             );
             p.galley(at, g, th.dim);
-            paint_attention_badge(ui, &p, row, rp.agent, rp.bell);
-        } else if paint_attention_badge(ui, &p, row, rp.agent, rp.bell) {
+            paint_attention_badge(ui, &p, row, rp.agent, rp.bell, z);
+        } else if paint_attention_badge(ui, &p, row, rp.agent, rp.bell, z) {
             // The attention cue outranks the "min"/"tab" state labels.
         } else if rp.minimized {
             p.text(
-                egui::pos2(row.max.x - 8.0, row.center().y),
+                egui::pos2(row.max.x - 8.0 * z, row.center().y),
                 egui::Align2::RIGHT_CENTER,
                 "min",
-                egui::FontId::proportional(10.0),
+                egui::FontId::proportional(10.0 * z),
                 th.dim,
             );
         } else if rp.background_tab {
             p.text(
-                egui::pos2(row.max.x - 8.0, row.center().y),
+                egui::pos2(row.max.x - 8.0 * z, row.center().y),
                 egui::Align2::RIGHT_CENTER,
                 "tab",
-                egui::FontId::proportional(10.0),
+                egui::FontId::proportional(10.0 * z),
                 th.dim,
             );
         }
@@ -2459,8 +2501,8 @@ impl PanelView {
         // the row is no longer hovered in that frame.
         if rp.project_row {
             let anchor = egui::Rect::from_center_size(
-                egui::pos2(row.max.x - 42.0, row.center().y),
-                egui::vec2(16.0, 16.0),
+                egui::pos2(row.max.x - 42.0 * z, row.center().y),
+                egui::vec2(16.0, 16.0) * z,
             )
             .intersect(clip);
             let ctx = ui.ctx().clone();
@@ -2524,19 +2566,24 @@ struct RowPaintOwned {
 
 /// Width [`paint_attention_badge`] needs at a row's right edge; 0 when it
 /// paints nothing.
-pub(crate) fn attention_badge_w(agent: Option<crate::agent_state::AgentBadge>, bell: bool) -> f32 {
+pub(crate) fn attention_badge_w(
+    agent: Option<crate::agent_state::AgentBadge>,
+    bell: bool,
+    scale: f32,
+) -> f32 {
     use crate::agent_state::AgentState::{NeedsYou, Untrusted};
-    if agent.is_some_and(|b| b.state == NeedsYou) {
-        58.0 // "needs you" label outranks the bell dot
-    } else if bell {
-        20.0 // pulsing bell dot
-    } else if agent.is_some_and(|b| b.state == Untrusted) {
-        58.0 // "untrusted" is as wide as "needs you"
-    } else if agent.is_some() {
-        50.0 // "working" / "idle" / "done" label
-    } else {
-        0.0
-    }
+    scale
+        * if agent.is_some_and(|b| b.state == NeedsYou) {
+            58.0 // "needs you" label outranks the bell dot
+        } else if bell {
+            20.0 // pulsing bell dot
+        } else if agent.is_some_and(|b| b.state == Untrusted) {
+            58.0 // "untrusted" is as wide as "needs you"
+        } else if agent.is_some() {
+            50.0 // "working" / "idle" / "done" label
+        } else {
+            0.0
+        }
 }
 
 /// A Session's attention cue in a row's right-edge slot, shared by the
@@ -2550,14 +2597,15 @@ pub(crate) fn paint_attention_badge(
     row: egui::Rect,
     agent: Option<crate::agent_state::AgentBadge>,
     bell: bool,
+    scale: f32,
 ) -> bool {
     let th = crate::theme::live(ui.ctx());
     if let Some(badge) = agent.filter(|b| b.state == crate::agent_state::AgentState::NeedsYou) {
-        paint_state_label(p, row, badge, th.bell);
+        paint_state_label(p, row, badge, th.bell, scale);
     } else if bell {
         p.circle_filled(
-            egui::pos2(row.max.x - 12.0, row.center().y),
-            3.5,
+            egui::pos2(row.max.x - 12.0 * scale, row.center().y),
+            3.5 * scale,
             bell_pulse(
                 ui.input(|i| i.time),
                 crate::config::live(ui.ctx()).bell_period as f64,
@@ -2566,7 +2614,7 @@ pub(crate) fn paint_attention_badge(
         );
     } else if let Some(badge) = agent {
         let color = if badge.finished { th.text } else { th.dim };
-        paint_state_label(p, row, badge, color);
+        paint_state_label(p, row, badge, color, scale);
     } else {
         return false;
     }
@@ -2580,12 +2628,13 @@ fn paint_state_label(
     row: egui::Rect,
     badge: crate::agent_state::AgentBadge,
     color: egui::Color32,
+    scale: f32,
 ) {
     p.text(
-        egui::pos2(row.max.x - 8.0, row.center().y),
+        egui::pos2(row.max.x - 8.0 * scale, row.center().y),
         egui::Align2::RIGHT_CENTER,
         crate::agent_state::badge_label(badge),
-        egui::FontId::proportional(10.0),
+        egui::FontId::proportional(10.0 * scale),
         color,
     );
 }
@@ -2600,9 +2649,10 @@ fn paint_folder_disclosure(
     icon_c: egui::Pos2,
     collapsed: bool,
     color: egui::Color32,
+    scale: f32,
 ) {
-    let c = egui::pos2(icon_c.x + 5.4, icon_c.y + 5.0);
-    let s = 2.5;
+    let c = egui::pos2(icon_c.x + 5.4 * scale, icon_c.y + 5.0 * scale);
+    let s = 2.5 * scale;
     let pts = if collapsed {
         [
             egui::pos2(c.x - s * 0.55, c.y - s),
@@ -2641,8 +2691,13 @@ pub(crate) fn paint_chevron(p: &egui::Painter, c: egui::Pos2, up: bool, color: e
 /// policy as `paint_chevron`: no confidence a picture-ish symbol codepoint is
 /// covered by every fallback font, so it's drawn as vector strokes instead of
 /// a text glyph (Chat's `§` is Latin-1 and known-safe; this isn't).
-pub(crate) fn paint_image_glyph(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
-    let half = 4.4;
+pub(crate) fn paint_image_glyph(
+    p: &egui::Painter,
+    c: egui::Pos2,
+    color: egui::Color32,
+    scale: f32,
+) {
+    let half = 4.4 * scale;
     let frame = egui::Rect::from_center_size(c, egui::vec2(half * 2.0, half * 2.0));
     let stroke = egui::Stroke::new(1.1, color);
     p.rect_stroke(
@@ -2651,16 +2706,26 @@ pub(crate) fn paint_image_glyph(p: &egui::Painter, c: egui::Pos2, color: egui::C
         stroke,
         egui::StrokeKind::Inside,
     );
-    p.circle_filled(egui::pos2(frame.min.x + 2.2, frame.min.y + 2.2), 1.0, color);
+    p.circle_filled(
+        egui::pos2(frame.min.x + 2.2 * scale, frame.min.y + 2.2 * scale),
+        scale,
+        color,
+    );
     let ridge = [
-        egui::pos2(frame.min.x + 1.0, frame.max.y - 1.2),
-        egui::pos2(c.x - 0.6, c.y + 0.6),
-        egui::pos2(c.x + 1.4, c.y - 1.2),
-        egui::pos2(frame.max.x - 1.0, frame.max.y - 1.2),
+        egui::pos2(frame.min.x + scale, frame.max.y - 1.2 * scale),
+        egui::pos2(c.x - 0.6 * scale, c.y + 0.6 * scale),
+        egui::pos2(c.x + 1.4 * scale, c.y - 1.2 * scale),
+        egui::pos2(frame.max.x - scale, frame.max.y - 1.2 * scale),
     ];
     p.line_segment([ridge[0], ridge[1]], stroke);
     p.line_segment([ridge[1], ridge[2]], stroke);
     p.line_segment([ridge[2], ridge[3]], stroke);
+}
+
+/// Font zoom for the expanded layouts' painted geometry. The collapsed rails
+/// stay unscaled: their extent is `RAIL_W`, which the wm lays out.
+fn zoom(ui: &egui::Ui) -> f32 {
+    crate::view_scale::ViewScale::from_ctx(ui.ctx()).factor()
 }
 
 fn row_visible(row: egui::Rect, clip: egui::Rect) -> bool {
@@ -2865,14 +2930,14 @@ mod tests {
     fn vertical_content_height_shrinks_only_the_folded_project() {
         let projects = [(1, 3usize), (2, 2usize)];
         let row_h = 22.0;
-        let open = vertical_content_height(&projects, &HashSet::new(), row_h);
+        let open = vertical_content_height(&projects, &HashSet::new(), row_h, 4.0);
         let mut folded = HashSet::new();
         folded.insert(1);
-        let shut = vertical_content_height(&projects, &folded, row_h);
+        let shut = vertical_content_height(&projects, &folded, row_h, 4.0);
         // Project 1 drops 3 tab rows; project 2 is unchanged.
         assert_eq!(open - shut, row_h * 3.0);
         folded.insert(2);
-        let both = vertical_content_height(&projects, &folded, row_h);
+        let both = vertical_content_height(&projects, &folded, row_h, 4.0);
         assert_eq!(open - both, row_h * 5.0);
     }
 
