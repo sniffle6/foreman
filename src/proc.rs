@@ -139,6 +139,88 @@ fn closest_agent(
         .map(|(_, _, kind)| kind)
 }
 
+/// A native Codex binary. The TUI and its daemon are both `codex.exe`; the npm
+/// `node …\codex.js` launcher above the TUI is not, so each TUI counts once.
+fn native_codex(row: &ProcRow) -> bool {
+    std::path::Path::new(&row.name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("codex"))
+}
+
+/// Codex's shared app-server daemon, a child of the first TUI that started it.
+fn managed_daemon(row: &ProcRow) -> bool {
+    native_codex(row)
+        && row.cmd.iter().any(|a| a == "app-server")
+        && row.cmd.iter().any(|a| a == "--managed-daemon")
+}
+
+/// Every Codex TUI attached to a shared daemon: its row index, and whether it
+/// started a daemon (one descends from it). Empty when no daemon runs, since a
+/// TUI then keeps its server in-process whatever its flags say. Table-wide on
+/// purpose: a TUI outside Foreman attaches to the same daemon and its hooks
+/// carry the owning pane's IDs just the same. A row with an unreadable command
+/// line is skipped rather than guessed to be a TUI.
+fn daemon_tuis(table: &[ProcRow]) -> Vec<(usize, bool)> {
+    let daemons: Vec<&ProcRow> = table.iter().filter(|r| managed_daemon(r)).collect();
+    if daemons.is_empty() {
+        return Vec::new();
+    }
+    table
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            native_codex(row)
+                && !row.cmd.is_empty()
+                && crate::agent_command::codex_attaches_daemon(&row.cmd[1..])
+        })
+        .map(|(i, row)| {
+            let owns = daemons.iter().any(|d| descends_from(table, d, row.pid));
+            (i, owns)
+        })
+        .collect()
+}
+
+/// Do the hook events of the pane under `root_pid` carry someone else's
+/// identity? True for a Codex pane whose TUI (the native Codex closest to the
+/// shell) is attached to a daemon it did not start: its events land on the
+/// owner's row. True for the owner too while any other attached TUI lives:
+/// foreign events land on it. A lone owner is correct and stays false. `tuis`
+/// = [`daemon_tuis`] of `table`.
+///
+/// Several daemons (one per `CODEX_HOME`) are not told apart: a TUI that owns
+/// none flags every owner, since the scan cannot see which one it joined.
+fn shares_daemon(
+    table: &[ProcRow],
+    agents: &[(usize, IconKind)],
+    tuis: &[(usize, bool)],
+    root_pid: u32,
+) -> bool {
+    if tuis.is_empty() || closest_agent(table, agents, root_pid) != Some(IconKind::Codex) {
+        return false;
+    }
+    let Some(mine) = table
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| native_codex(row))
+        .filter_map(|(i, row)| Some((depth_below(table, row, root_pid)?, row.pid, i)))
+        .min()
+        .map(|(_, _, i)| i)
+    else {
+        return false;
+    };
+    match tuis.iter().find(|(i, _)| *i == mine) {
+        None => false,
+        Some((_, false)) => true,
+        Some((_, true)) => tuis.iter().any(|(i, owns)| *i != mine && !owns),
+    }
+}
+
+#[cfg(test)]
+fn detect_shared_daemon(table: &[ProcRow], root_pid: u32) -> bool {
+    shares_daemon(table, &agent_rows(table), &daemon_tuis(table), root_pid)
+}
+
 /// One top-level process the shell launched, for the close-confirm list. Plain
 /// data so the selection logic is unit-tested with synthetic tables.
 pub struct ProcInfo {
@@ -217,18 +299,42 @@ struct Snapshot {
     taken: Instant,
     /// [`agent_rows`] of `table`, computed by the scan.
     agent_rows: Vec<(usize, IconKind)>,
-    /// `agent_for`'s answer per shell PID against this table.
-    answers: Mutex<HashMap<u32, Option<IconKind>>>,
+    /// [`daemon_tuis`] of `table`, computed by the scan.
+    daemon_tuis: Vec<(usize, bool)>,
+    /// The answers per shell PID against this table.
+    answers: Mutex<HashMap<u32, Answer>>,
+}
+
+/// What a scan says about one shell.
+#[derive(Clone, Copy)]
+struct Answer {
+    agent: Option<IconKind>,
+    shares_daemon: bool,
 }
 
 impl Snapshot {
     fn new(table: Vec<ProcRow>, taken: Instant) -> Self {
         Self {
             agent_rows: agent_rows(&table),
+            daemon_tuis: daemon_tuis(&table),
             table,
             taken,
             answers: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn answer(&self, root_pid: u32) -> Answer {
+        *lock(&self.answers)
+            .entry(root_pid)
+            .or_insert_with(|| Answer {
+                agent: closest_agent(&self.table, &self.agent_rows, root_pid),
+                shares_daemon: shares_daemon(
+                    &self.table,
+                    &self.agent_rows,
+                    &self.daemon_tuis,
+                    root_pid,
+                ),
+            })
     }
 }
 
@@ -370,10 +476,17 @@ fn creation_time(pid: u32) -> u64 {
 /// `None` until the first lands) and memoizes per PID against it, so calling it
 /// per-tab per-frame is cheap and never waits on a scan.
 pub fn agent_for(root_pid: u32) -> Option<IconKind> {
-    let snap = scanner().latest()?;
-    *lock(&snap.answers)
-        .entry(root_pid)
-        .or_insert_with(|| closest_agent(&snap.table, &snap.agent_rows, root_pid))
+    scanner().latest()?.answer(root_pid).agent
+}
+
+/// Is the Codex under `root_pid` attached to a shared daemon with another
+/// TUI, so hook events for this pane cannot be trusted ([`shares_daemon`])?
+/// Same scan, same memo and same lag as [`agent_for`]; false until the first
+/// scan lands, and always false for a WSL pane, which the scan cannot see into.
+pub fn codex_shares_daemon(root_pid: u32) -> bool {
+    scanner()
+        .latest()
+        .is_some_and(|snap| snap.answer(root_pid).shares_daemon)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -630,6 +743,193 @@ mod tests {
             row(200, 150, "claude.exe", &["claude"]),
         ];
         assert_eq!(detect_agent(&t, 100), Some(IconKind::Claude));
+    }
+
+    // Shapes copied from a live table (Codex 0.173.0, npm install, 2026-12-03):
+    // shell -> node codex.js -> codex.exe (TUI) -> codex.exe app-server
+    // --managed-daemon, plus a `pid-update-loop` sibling of the daemon.
+
+    const NPM: &str = r"C:\npm\node_modules\@openai\codex\bin\codex.js";
+    const TUI: &str = r"C:\npm\vendor\bin\codex.exe";
+    const DAEMON: &str = r"\\?\C:\Users\u\.codex\packages\app-server-daemon\bin\codex.exe";
+
+    /// A pane: shell `pid`, the npm launcher at `pid + 1`, the TUI at `pid + 2`.
+    fn codex_pane(pid: u32, args: &[&str]) -> Vec<ProcRow> {
+        fn with<'a>(program: &[&'a str], args: &[&'a str]) -> Vec<&'a str> {
+            [program, args].concat()
+        }
+        let with = |program| with(program, args);
+        vec![
+            row(pid, 1, "powershell.exe", &["powershell"]),
+            row(pid + 1, pid, "node.exe", &with(&["node", NPM])),
+            row(pid + 2, pid + 1, "codex.exe", &with(&[TUI])),
+        ]
+    }
+
+    /// The daemon a TUI started, at `pid`, with its helper at `pid + 1`.
+    fn daemon(pid: u32, tui: u32) -> Vec<ProcRow> {
+        vec![
+            row(
+                pid,
+                tui,
+                "codex.exe",
+                &[
+                    DAEMON,
+                    "app-server",
+                    "--listen",
+                    "unix://",
+                    "--managed-daemon",
+                ],
+            ),
+            row(
+                pid + 1,
+                tui,
+                "codex.exe",
+                &[DAEMON, "app-server", "daemon", "pid-update-loop"],
+            ),
+        ]
+    }
+
+    fn flagged(table: &[ProcRow], shells: &[u32]) -> Vec<bool> {
+        let mut reversed = table.to_vec();
+        reversed.reverse();
+        shells
+            .iter()
+            .map(|&shell| {
+                let hit = detect_shared_daemon(table, shell);
+                assert_eq!(
+                    hit,
+                    detect_shared_daemon(&reversed, shell),
+                    "table order changed the answer for shell {shell}"
+                );
+                hit
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shared_daemon_flags_both_sides_and_only_while_shared() {
+        // (name, table, [shell 100, shell 200] flagged)
+        let lone_owner = [codex_pane(100, &[]), daemon(900, 102)].concat();
+        let cases: Vec<(&str, Vec<ProcRow>, [bool; 2])> = vec![
+            (
+                "wrapped codex next to a daemon owner",
+                [
+                    lone_owner.clone(),
+                    codex_pane(200, &["--no-daemon", "task"]),
+                ]
+                .concat(),
+                [false, false],
+            ),
+            (
+                "lone daemon owner",
+                [
+                    lone_owner.clone(),
+                    vec![row(200, 1, "powershell.exe", &["powershell"])],
+                ]
+                .concat(),
+                [false, false],
+            ),
+            (
+                "owner + second attached TUI",
+                [lone_owner.clone(), codex_pane(200, &["resume", "--last"])].concat(),
+                [true, true],
+            ),
+            (
+                "non-interactive subcommand next to the owner",
+                [lone_owner.clone(), codex_pane(200, &["exec", "task"])].concat(),
+                [false, false],
+            ),
+            (
+                "explicit server next to the owner",
+                [
+                    lone_owner.clone(),
+                    codex_pane(200, &["--remote", "ws://host"]),
+                ]
+                .concat(),
+                [false, false],
+            ),
+            (
+                "no daemon at all (older Codex): nothing is shared",
+                [codex_pane(100, &[]), codex_pane(200, &[])].concat(),
+                [false, false],
+            ),
+            (
+                "the owner quit and its daemon outlived it",
+                [daemon(900, 102), codex_pane(200, &[])].concat(),
+                [false, true],
+            ),
+            (
+                "two daemons, each with a lone owner (two CODEX_HOMEs)",
+                [lone_owner.clone(), codex_pane(200, &[]), daemon(950, 202)].concat(),
+                [false, false],
+            ),
+            (
+                "Claude and Grok panes beside a shared daemon",
+                [
+                    vec![
+                        row(100, 1, "powershell.exe", &["powershell"]),
+                        row(101, 100, "claude.exe", &["claude"]),
+                        row(200, 1, "powershell.exe", &["powershell"]),
+                        row(201, 200, "grok.exe", &["grok"]),
+                    ],
+                    codex_pane(300, &[]),
+                    daemon(900, 302),
+                    codex_pane(400, &[]),
+                ]
+                .concat(),
+                [false, false],
+            ),
+        ];
+        for (name, table, want) in cases {
+            assert_eq!(flagged(&table, &[100, 200]), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tui_outside_any_pane_still_makes_the_owner_untrusted() {
+        // Codex typed in another terminal app attaches to the same daemon; its
+        // hooks run there with the owning pane's IDs.
+        let mut t = [codex_pane(100, &[]), daemon(900, 102)].concat();
+        t.push(row(700, 1, "codex.exe", &[TUI]));
+        assert!(detect_shared_daemon(&t, 100));
+    }
+
+    #[test]
+    fn codex_under_another_agent_never_flags_that_agents_pane() {
+        // Claude's Bash tool runs an attached Codex: the pane is Claude's.
+        let mut t = vec![
+            row(100, 1, "powershell.exe", &["powershell"]),
+            row(101, 100, "claude.exe", &["claude"]),
+            row(102, 101, "codex.exe", &[TUI]),
+        ];
+        t.extend([codex_pane(200, &[]), daemon(900, 202)].concat());
+        assert_eq!(flagged(&t, &[100, 200]), [false, true]);
+    }
+
+    #[test]
+    fn the_desktop_apps_own_server_and_unreadable_rows_are_not_tuis() {
+        // Seen live: the Codex desktop app runs `codex.exe -c … app-server`
+        // with no `--managed-daemon`. Neither it nor a codex.exe whose command
+        // line cannot be read may count as a second TUI against a lone owner.
+        let mut t = [codex_pane(100, &[]), daemon(900, 102)].concat();
+        t.push(row(
+            700,
+            1,
+            "codex.exe",
+            &["codex.exe", "-c", "features.x=true", "app-server"],
+        ));
+        t.push(row(
+            710,
+            1,
+            "codex.exe",
+            &["codex.exe", "-c", "x=1", "exec-server", "--remote", "h"],
+        ));
+        t.push(row(720, 1, "codex.exe", &[]));
+        assert!(!detect_shared_daemon(&t, 100));
+        // And with no managed daemon, the app's server makes nothing shared.
+        let app_only = [codex_pane(100, &[]), vec![t[5].clone()]].concat();
+        assert!(!detect_shared_daemon(&app_only, 100));
     }
 
     #[test]

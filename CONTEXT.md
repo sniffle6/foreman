@@ -158,6 +158,12 @@ Set on an agent Session when a turn ends; cleared when the Session gets keyboard
 focus, in the same place the Bell clears.
 _Avoid_: finished, complete, unread.
 
+**Untrusted**:
+Shown in place of an agent state when hook events cannot be attributed to the
+Session: its Codex shares an app-server daemon with another Codex, so one
+pane's IDs ride on every pane's events. Not a state the agent is in.
+_Avoid_: unknown, stale, error.
+
 ### Input & control
 
 **Leader**:

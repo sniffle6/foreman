@@ -54,6 +54,11 @@ pub enum AgentState {
     Working,
     NeedsYou,
     Idle,
+    /// Hook events for this pane cannot be attributed to it: its Codex shares
+    /// an app-server daemon with another TUI (`proc::codex_shares_daemon`).
+    /// Never stored in a slot; [`AgentStateSlot::badge`] reports it in place
+    /// of whatever the slot holds.
+    Untrusted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +74,7 @@ pub fn badge_label(badge: AgentBadge) -> &'static str {
         (AgentState::Working, _) => "working",
         (AgentState::Idle, true) => "done",
         (AgentState::Idle, false) => "idle",
+        (AgentState::Untrusted, _) => "untrusted",
     }
 }
 
@@ -121,9 +127,19 @@ impl AgentStateSlot {
     /// `None` hides the badge: no event yet, the process exited, or the pane
     /// no longer shows this provider's icon (the agent quit back to its shell,
     /// or a different agent runs here now).
-    pub fn badge(&self, icon: IconKind, exited: bool) -> Option<AgentBadge> {
+    ///
+    /// `shares_daemon` (the process scan's verdict on a Codex pane) wins over
+    /// the slot, and needs no event: the pane that does not own the daemon
+    /// never receives one.
+    pub fn badge(&self, icon: IconKind, exited: bool, shares_daemon: bool) -> Option<AgentBadge> {
         if exited {
             return None;
+        }
+        if shares_daemon && icon == IconKind::Codex {
+            return Some(AgentBadge {
+                state: AgentState::Untrusted,
+                finished: false,
+            });
         }
         let source = self.source?;
         let state = self.state?;
@@ -148,7 +164,34 @@ mod tests {
     }
 
     fn badge(slot: &AgentStateSlot, icon: IconKind) -> Option<AgentBadge> {
-        slot.badge(icon, false)
+        slot.badge(icon, false, false)
+    }
+
+    const UNTRUSTED: Option<AgentBadge> = Some(AgentBadge {
+        state: AgentState::Untrusted,
+        finished: false,
+    });
+
+    #[test]
+    fn a_shared_daemon_replaces_any_codex_state_and_needs_no_event() {
+        let mut slot = AgentStateSlot::default();
+        assert_eq!(
+            slot.badge(IconKind::Codex, false, true),
+            UNTRUSTED,
+            "the pane that does not own the daemon never gets an event"
+        );
+        run(&mut slot, Codex, &[UserPromptSubmit, Stop]);
+        assert_eq!(slot.badge(IconKind::Codex, false, true), UNTRUSTED);
+        assert_eq!(
+            slot.badge(IconKind::Codex, false, false),
+            DONE,
+            "the slot is untouched: the flag clears back to it"
+        );
+        assert_eq!(slot.badge(IconKind::Codex, true, true), None, "exited");
+        // The flag is a Codex fact; no other pane can show it.
+        run(&mut slot, Claude, &[UserPromptSubmit]);
+        assert_eq!(slot.badge(IconKind::Claude, false, true), WORKING);
+        assert_eq!(slot.badge(IconKind::PowerShell, false, true), None);
     }
 
     const WORKING: Option<AgentBadge> = Some(AgentBadge {
@@ -266,7 +309,11 @@ mod tests {
         let mut slot = AgentStateSlot::default();
         run(&mut slot, Claude, &[UserPromptSubmit]);
         assert_eq!(badge(&slot, IconKind::Claude), WORKING);
-        assert_eq!(slot.badge(IconKind::Claude, true), None, "exited process");
+        assert_eq!(
+            slot.badge(IconKind::Claude, true, false),
+            None,
+            "exited process"
+        );
         assert_eq!(
             badge(&slot, IconKind::PowerShell),
             None,
@@ -281,13 +328,13 @@ mod tests {
 
     #[test]
     fn labels_are_distinct_per_state_and_done_differs_from_idle() {
-        let labels: Vec<&str> = [WORKING, NEEDS, IDLE, DONE]
+        let labels: Vec<&str> = [WORKING, NEEDS, IDLE, DONE, UNTRUSTED]
             .into_iter()
             .map(|b| badge_label(b.unwrap()))
             .collect();
         let mut unique = labels.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 4, "{labels:?}");
+        assert_eq!(unique.len(), 5, "{labels:?}");
     }
 }

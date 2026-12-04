@@ -164,6 +164,27 @@ const CODEX_OTHER_SUBCOMMANDS: &[&str] = &[
     "help",
 ];
 
+/// `--remote` is an explicit server choice; Codex rejects it with --no-daemon.
+fn chooses_server(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--no-daemon" || a == "--remote" || a.starts_with("--remote="))
+}
+
+/// Does a running Codex with these arguments (program name left out) attach
+/// to the shared daemon: an interactive TUI that names no server of its own?
+///
+/// Unlike [`codex_in_process`] this looks for a subcommand at any position,
+/// because a live command line can carry global options first (the desktop
+/// app runs `codex.exe -c … app-server`). The cost: an option value that
+/// happens to be a subcommand name (`--cd app`) reads as that subcommand, so
+/// the TUI goes unnoticed.
+pub fn codex_attaches_daemon(args: &[String]) -> bool {
+    !chooses_server(args)
+        && !args
+            .iter()
+            .any(|a| CODEX_OTHER_SUBCOMMANDS.contains(&a.as_str()))
+}
+
 /// `argv` with `--no-daemon` added when it launches an interactive Codex TUI;
 /// `None` when it is not one or already chooses its server.
 ///
@@ -178,11 +199,7 @@ pub fn codex_in_process(argv: &[String]) -> Option<Vec<String>> {
     if !stem.eq_ignore_ascii_case("codex") {
         return None;
     }
-    // `--remote` is an explicit server choice; Codex rejects it with --no-daemon.
-    if argv[1..]
-        .iter()
-        .any(|a| a == "--no-daemon" || a == "--remote" || a.starts_with("--remote="))
-    {
+    if chooses_server(&argv[1..]) {
         return None;
     }
     let at = match argv.get(1).map(String::as_str) {
@@ -407,6 +424,32 @@ mod tests {
             vec!["codexx"],
         ] {
             assert_eq!(codex_in_process(&words(&argv)), None, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_interactive_codex_without_its_own_server_attaches_to_the_daemon() {
+        for (args, attaches) in [
+            (vec![], true),
+            (vec!["fix the exec bug"], true),
+            (vec!["-m", "x", "task"], true),
+            (vec!["resume", "--last"], true),
+            (vec!["fork"], true),
+            (vec!["--no-daemon"], false),
+            (vec!["resume", "--no-daemon"], false),
+            (vec!["--remote", "ws://h"], false),
+            (vec!["--remote=ws://h"], false),
+            (vec!["exec", "task"], false),
+            (vec!["review"], false),
+            // Global options before the subcommand, as the desktop app runs it.
+            (vec!["-c", "features.x=true", "app-server"], false),
+            (
+                vec!["app-server", "--listen", "unix://", "--managed-daemon"],
+                false,
+            ),
+            (vec!["app-server", "daemon", "pid-update-loop"], false),
+        ] {
+            assert_eq!(codex_attaches_daemon(&words(&args)), attaches, "{args:?}");
         }
     }
 

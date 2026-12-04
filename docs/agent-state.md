@@ -86,10 +86,29 @@ fires nothing and its rows show no badge.
   flag needs Codex 0.156+; an older Codex rejects it and does not start.
   New local shell panes also wrap a hand-typed `codex` command so its naming
   and state hooks inherit that pane's IDs. Open a fresh pane after updating.
-  Explicit paths, custom profile commands, and explicit server choices can
-  bypass the wrapper. Directly launching a shared-daemon TUI can still send
-  its title and state to the daemon owner's row. WSL Bash gets the launch
-  wrapper, but WSL process detection and hook installation have their own limits.
+  Explicit paths, custom profile commands, and panes opened before the
+  update bypass the wrapper. WSL Bash gets the launch wrapper, but WSL
+  process detection and hook installation have their own limits.
+- **A Codex that bypassed the wrapper shows `untrusted`.** The process scan
+  (`shares_daemon` in `src/proc.rs`) flags a Codex pane whose TUI is attached
+  to a daemon it did not start, and the daemon's owner while any other
+  attached TUI lives, in or outside Foreman. A lone owner is correct and is
+  not flagged. `status --json` leaves `agent_state` out and adds
+  `agent_state_untrusted: "codex_shared_daemon"`; chat delivery treats the
+  pane as having no state. The fix for the user is to quit that Codex and
+  type `codex` in a fresh pane.
+  - **Hook events for a flagged row are dropped, titles included, and its
+    state slot is reset.** They carry the owner's IDs whoever sent them, so
+    there is no telling the owner's own prompt from another pane's. A row
+    that keeps an old name is better than one named after someone else's
+    work. After the flag clears the row shows no badge until its next event.
+  - **The flag lags by one scan** (`REFRESH_EVERY`), so an event in that
+    window can still land on the owner.
+  - **`--remote` is not flagged.** It names its own server, not the daemon;
+    its hooks run wherever that server is, so the row just stays blank.
+  - **Daemons are not told apart.** With one per `CODEX_HOME`, a TUI that
+    started none flags every owner: the scan reads no environment.
+  - **WSL panes are never flagged**: the scan cannot see into the VM.
   Verified through `foreman status --json` on 2026-12-03 with Codex 0.173.0:
   hand-typed PowerShell and cmd Sessions with the same terminal ID in different
   projects each received their own prompt's title and went from Working to

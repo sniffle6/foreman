@@ -890,7 +890,10 @@ impl ChatRoom {
                         msg.to.contains(&l.id)
                     };
                 let allowed = match l.agent_state {
-                    None | Some(crate::agent_state::AgentState::Idle) => true,
+                    // Untrusted never gets here: `chat_tick` reports it as None.
+                    None
+                    | Some(crate::agent_state::AgentState::Idle)
+                    | Some(crate::agent_state::AgentState::Untrusted) => true,
                     Some(crate::agent_state::AgentState::Working) => msg.now,
                     Some(crate::agent_state::AgentState::NeedsYou) => false,
                 };
@@ -1072,7 +1075,13 @@ mod tests {
     #[test]
     fn delivery_obeys_state_and_urgency_table() {
         use crate::agent_state::AgentState::*;
-        for state in [None, Some(Working), Some(NeedsYou), Some(Idle)] {
+        for state in [
+            None,
+            Some(Working),
+            Some(NeedsYou),
+            Some(Idle),
+            Some(Untrusted),
+        ] {
             for urgent in [false, true] {
                 for ready in [false, true] {
                     let mut room = ChatRoom::new();
@@ -1083,7 +1092,7 @@ mod tests {
                     let got = room.tick("p1", &[receiver]);
                     let expected = ready
                         && match state {
-                            None | Some(Idle) => true,
+                            None | Some(Idle) | Some(Untrusted) => true,
                             Some(Working) => urgent,
                             Some(NeedsYou) => false,
                         };

@@ -343,7 +343,8 @@ impl AgentGroup {
             Some((AgentState::Working, _)) => Self::Working,
             Some((AgentState::Idle, true)) => Self::Done,
             Some((AgentState::Idle, false)) => Self::Idle,
-            None => Self::NoState,
+            // No state Foreman can vouch for; the row's own label says why.
+            Some((AgentState::Untrusted, _)) | None => Self::NoState,
         }
     }
 
@@ -2524,10 +2525,13 @@ struct RowPaintOwned {
 /// Width [`paint_attention_badge`] needs at a row's right edge; 0 when it
 /// paints nothing.
 pub(crate) fn attention_badge_w(agent: Option<crate::agent_state::AgentBadge>, bell: bool) -> f32 {
-    if agent.is_some_and(|b| b.state == crate::agent_state::AgentState::NeedsYou) {
+    use crate::agent_state::AgentState::{NeedsYou, Untrusted};
+    if agent.is_some_and(|b| b.state == NeedsYou) {
         58.0 // "needs you" label outranks the bell dot
     } else if bell {
         20.0 // pulsing bell dot
+    } else if agent.is_some_and(|b| b.state == Untrusted) {
+        58.0 // "untrusted" is as wide as "needs you"
     } else if agent.is_some() {
         50.0 // "working" / "idle" / "done" label
     } else {

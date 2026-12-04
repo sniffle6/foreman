@@ -180,6 +180,10 @@ pub struct StatusProjectLine {
     pub placement: String,
 }
 
+/// `agent_state_untrusted`: the pane's Codex shares an app-server daemon with
+/// another TUI, so hooks carry one pane's IDs for all of them.
+pub const UNTRUSTED_SHARED_DAEMON: &str = "codex_shared_daemon";
+
 /// `status --json` terminal line; it carries its `project` because a `tN` is
 /// unique only within one. Absent optional fields mean "not known", never a
 /// default: no `agent_state` is not `idle`.
@@ -204,6 +208,10 @@ pub struct StatusTerminalLine {
     /// absent while state is off in Settings or no hook has fired yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_state: Option<String>,
+    /// Why this pane's hook events cannot be trusted, in which case
+    /// `agent_state` is absent: [`UNTRUSTED_SHARED_DAEMON`]. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_state_untrusted: Option<String>,
     /// The Remote's name for a Remote Session; absent for a local one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
@@ -2449,7 +2457,9 @@ project (unknown pN is an error).
 projects). Project lines: project, name, cwd, placement. Terminal lines:
 project, terminal, title, agent (claude|codex|grok), state (running|exited),
 exit_code, chat (bool), placement, ready (bool: takes input yet),
-agent_state (working|needs_you|idle, from the agent's hooks), remote
+agent_state (working|needs_you|idle, from the agent's hooks),
+agent_state_untrusted (codex_shared_daemon: this Codex shares a daemon with
+another, so its hooks cannot be told apart and agent_state is left out), remote
 (the Remote's name, Remote Sessions only), and disconnected (true while a
 Remote Session's connection is down and waits for Enter or foreman
 reconnect; its state still reads exited), and chat_held (true while a
@@ -4243,6 +4253,7 @@ mod tests {
             placement: "front".into(),
             ready: true,
             agent_state: None,
+            agent_state_untrusted: None,
             remote: None,
             disconnected: false,
             chat_held: false,
@@ -4252,12 +4263,25 @@ mod tests {
             "agent",
             "exit_code",
             "agent_state",
+            "agent_state_untrusted",
             "remote",
             "disconnected",
             "chat_held",
         ] {
             assert!(!json.contains(&format!("\"{absent}\"")), "{json}");
         }
+        // The untrusted reason is its own field: `agent_state` keeps its
+        // three values for readers that predate it.
+        let untrusted = StatusTerminalLine {
+            agent_state_untrusted: Some(UNTRUSTED_SHARED_DAEMON.into()),
+            ..line.clone()
+        };
+        let json_untrusted = serde_json::to_string(&untrusted).unwrap();
+        assert!(
+            json_untrusted.contains(r#""agent_state_untrusted":"codex_shared_daemon""#)
+                && !json_untrusted.contains(r#""agent_state":"#),
+            "{json_untrusted}"
+        );
         assert_eq!(
             serde_json::from_str::<StatusTerminalLine>(&json).unwrap(),
             line

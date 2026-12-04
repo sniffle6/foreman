@@ -358,7 +358,7 @@ impl Content {
     /// the `agent_state_badges` setting gates it.
     fn agent_badge(&self) -> Option<crate::agent_state::AgentBadge> {
         match self {
-            Content::Terminal(s) => s.agent_state().badge(s.icon_kind(), s.has_exited()),
+            Content::Terminal(s) => s.agent_badge(),
             _ => None,
         }
     }
@@ -2795,14 +2795,19 @@ impl WindowManager {
                         };
                         let tag = term_tag(s.term_id());
                         let exit_code = s.exited();
-                        let agent_state = agent_state_enabled
-                            .then(|| s.agent_state().badge(s.icon_kind(), s.has_exited()))
-                            .flatten()
-                            .map(|b| match b.state {
-                                crate::agent_state::AgentState::Working => "working",
-                                crate::agent_state::AgentState::NeedsYou => "needs_you",
-                                crate::agent_state::AgentState::Idle => "idle",
-                            });
+                        let badge = agent_state_enabled.then(|| s.agent_badge()).flatten();
+                        // Untrusted leaves `agent_state` out (absent already
+                        // means "not known") and says why in its own field,
+                        // so a reader of the three old values is unaffected.
+                        let agent_state = badge.and_then(|b| match b.state {
+                            crate::agent_state::AgentState::Working => Some("working"),
+                            crate::agent_state::AgentState::NeedsYou => Some("needs_you"),
+                            crate::agent_state::AgentState::Idle => Some("idle"),
+                            crate::agent_state::AgentState::Untrusted => None,
+                        });
+                        let agent_state_untrusted = badge
+                            .filter(|b| b.state == crate::agent_state::AgentState::Untrusted)
+                            .map(|_| crate::control::UNTRUSTED_SHARED_DAEMON.to_string());
                         rows.push(Row::Terminal(StatusTerminalLine {
                             project: format!("p{pid}"),
                             chat: room.borrow().is_member(&tag),
@@ -2819,6 +2824,7 @@ impl WindowManager {
                             placement: place.into(),
                             ready: s.ready(),
                             agent_state: agent_state.map(str::to_string),
+                            agent_state_untrusted,
                             remote: s.remote().map(str::to_string),
                             disconnected: s.disconnected(),
                             chat_held: s.chat_held(),
@@ -6309,9 +6315,11 @@ impl WindowManager {
                         name: display_name(&tab.title).to_string(),
                         ready: s.chat_input_available(),
                         agent_state: if agent_state_enabled {
-                            s.agent_state()
-                                .badge(s.icon_kind(), s.has_exited())
+                            // Untrusted is unknown to delivery: it falls
+                            // back to the settle-based path, as with no hooks.
+                            s.agent_badge()
                                 .map(|b| b.state)
+                                .filter(|state| *state != crate::agent_state::AgentState::Untrusted)
                         } else {
                             None
                         },
@@ -8232,6 +8240,12 @@ impl WindowManager {
                     {
                         continue;
                     }
+                    // A shared Codex daemon stamps every TUI's hooks with this
+                    // pane's IDs, so the prompt may be another pane's. A stale
+                    // name beats one that describes someone else's work.
+                    if session.codex_shares_daemon() {
+                        return None;
+                    }
                     let accepted =
                         tab.agent_title
                             .begin(&event.vendor_session_id, prompt, epoch)?;
@@ -8288,6 +8302,14 @@ impl WindowManager {
                     // this may open its chat hold, whatever the icon says.
                     session.hook_arrived(event.hook_event);
                     if !source_matches_icon(event.source_agent, session.icon_kind()) {
+                        return false;
+                    }
+                    // Another TUI on this pane's Codex daemon may have sent
+                    // it. Forget what the slot held as well: once the flag
+                    // clears, a state built from events that were dropped (or
+                    // foreign) must not come back as this pane's.
+                    if session.codex_shares_daemon() {
+                        *session.agent_state_mut() = Default::default();
                         return false;
                     }
                     let was = session.agent_state().state();
@@ -12865,7 +12887,7 @@ mod tests {
         // The icon comes from the logical argv, not ssh.exe.
         let badge = session
             .agent_state()
-            .badge(session.icon_kind(), false)
+            .badge(session.icon_kind(), false, false)
             .expect("a badge once the event landed");
         assert_eq!(badge.state, crate::agent_state::AgentState::Working);
     }
@@ -15401,7 +15423,7 @@ mod tests {
             };
             session
                 .agent_state()
-                .badge(session.icon_kind(), false)
+                .badge(session.icon_kind(), false, false)
                 .map(|b| b.state)
         };
         assert!(

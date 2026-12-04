@@ -1564,6 +1564,22 @@ impl Session {
         &mut self.agent_state
     }
 
+    /// This pane's Codex shares an app-server daemon with another TUI, so a
+    /// hook event carrying this pane's IDs may be another pane's.
+    pub fn codex_shares_daemon(&self) -> bool {
+        self.root_pid.is_some_and(crate::proc::codex_shares_daemon)
+    }
+
+    /// The state badge for this Session, before the `agent_state_badges`
+    /// setting gates it.
+    pub fn agent_badge(&self) -> Option<crate::agent_state::AgentBadge> {
+        self.agent_state.badge(
+            self.icon_kind(),
+            self.has_exited(),
+            self.codex_shares_daemon(),
+        )
+    }
+
     /// Test hook: latch the Bell without parsing a real BEL (wm paint
     /// helpers). Production rings only via the `Listener`.
     #[cfg(test)]
